@@ -109,7 +109,7 @@ g1_development_environment/
 │   │   ├── CMakeLists.txt
 │   │   └── package.xml
 │   └── test_imports.py         # Quick smoke-test for rclpy + unitree_sdk2py
-├── docker-compose.yml          # Services: g1-dev-linux, g1-dev-headless, g1_simulator, g1_telemetry_listener
+├── docker-compose.yml          # Services: g1-dev-linux, livox_driver, g1-dev-headless, g1_simulator, g1_telemetry_listener
 ├── .bashrc                     # ROS 2 overlays & CYCLONEDDS_URI for docker exec shells (HOME=/workspace)
 ├── .env.example                # DISPLAY forwarding template for Linux hosts
 ├── .gitignore
@@ -212,10 +212,15 @@ image verification on macOS or on Linux hosts without X11 or the G1 Ethernet NIC
 ros2 launch g1_cognitive_nodes g1_sim_visualisation.launch.py
 ```
 
-This launch file starts three nodes:
+This launch file starts three nodes by default:
 1. `robot_state_publisher` — computes TF tree from URDF + `/joint_states`
 2. `g1_telemetry_listener` — bridges `/lowstate` (LowState) → `/joint_states` (JointState)
 3. `rviz2` — 3D visualisation
+
+`livox_driver` (`g1_livox_driver`) auto-starts with `g1-dev-linux` (and
+`g1_telemetry_listener`) via Docker Compose, so `enable_livox` defaults to
+`"false"` to prevent duplicate publishers. Pass `enable_livox:=true` when
+launching standalone without the `livox_driver` service.
 
 ### Run the C++ control node
 
@@ -274,10 +279,11 @@ low-level joint-command publishing.
 
 | Service                  | Purpose                            | Network        | Notes                           |
 |--------------------------|------------------------------------|-----------------|---------------------------------|
-| `g1-dev-linux`           | Interactive Linux dev shell (`x86_64` / `arm64`) | `host` | Privileged, IPC host, X11, `cyclonedds_linux.xml` |
+| `g1-dev-linux`           | Interactive Linux dev shell (`x86_64` / `arm64`) | `host` | Privileged, IPC host, X11, `cyclonedds_linux.xml`, depends on `livox_driver` |
+| `livox_driver`           | Livox Mid-360 LiDAR driver (`g1_livox_driver`)   | `host` | IPC host, `/dev/shm`, `cyclonedds_linux.xml`, `MID360_config.json` |
 | `g1-dev-headless`        | Headless build & test shell (Linux & macOS) | Default bridge | No X11, no `privileged`, `G1_HEADLESS=1`, `CYCLONEDDS_URI` unset |
 | `g1_simulator`           | Mock joint-state publisher         | `g1_sim_net`    | Runs `g1_mock_publisher.py`, `G1_HEADLESS=1` |
-| `g1_telemetry_listener`  | Headless visualisation pipeline    | `host`          | Runs launch file (`cyclonedds_linux.xml`) |
+| `g1_telemetry_listener`  | Headless visualisation pipeline    | `host`          | IPC host, `/dev/shm`, depends on `livox_driver`, runs launch file |
 
 ---
 

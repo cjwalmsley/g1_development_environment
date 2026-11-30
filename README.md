@@ -41,7 +41,7 @@ g1_development_environment/           # Git Repository Root
 │   │   ├── src/                # g1_control_node.cpp, main.cpp
 │   │   └── test/               # GTest suite (test_g1_control_node.cpp)
 │   └── test_imports.py         # Quick smoke-test for rclpy + unitree_sdk2py
-├── docker-compose.yml          # Services: g1-dev-linux, g1-dev-headless, g1_simulator, g1_telemetry_listener
+├── docker-compose.yml          # Services: g1-dev-linux, livox_driver, g1-dev-headless, g1_simulator, g1_telemetry_listener
 ├── .bashrc                     # ROS 2 overlays & CycloneDDS env for docker exec shells
 ├── .env.example                # DISPLAY variable template for Linux hosts
 ├── AGENTS.md                   # Canonical AI coding agent reference
@@ -108,6 +108,8 @@ docker exec g1_dev_linux sh -lc 'test -O /tmp/.docker.xauth && echo ready'
    docker compose up -d --force-recreate g1-dev-linux
    docker exec -it g1_dev_linux bash
    ```
+
+   > **Note (Livox Mid-360 auto-start):** `docker compose up -d g1-dev-linux` automatically starts the `livox_driver` (`g1_livox_driver`) service, publishing `/livox/lidar` (`sensor_msgs/msg/PointCloud2`, `frame_id:=mid360_link`) and `/livox/imu`. To avoid duplicate publishers, `g1_sim_visualisation.launch.py` sets `enable_livox:=false` by default — pass `enable_livox:=true` if running standalone without the Compose service, or use `docker compose up -d --no-deps g1-dev-linux` to skip `livox_driver`.
 
 2. Inside the container, build the local workspace (if you modified `src/`) and verify `/lowstate` + RViz2:
 

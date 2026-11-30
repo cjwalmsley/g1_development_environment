@@ -112,6 +112,20 @@ class TestLaunchDescription:
         assert merged_params.get("xfer_format") == 0
         assert merged_params.get("frame_id") == "mid360_link"
 
+    def test_enable_livox_defaults_to_false(self):
+        from launch.actions import DeclareLaunchArgument
+
+        args = [
+            e
+            for e in self._ld.entities
+            if isinstance(e, DeclareLaunchArgument) and e.name == "enable_livox"
+        ]
+        assert len(args) == 1, "Expected enable_livox launch argument"
+        default_text = "".join(
+            getattr(part, "text", str(part)) for part in args[0].default_value
+        )
+        assert default_text == "false"
+
     def test_rviz2_present(self):
         nodes = self._get_node_actions()
         rviz = [

@@ -191,9 +191,10 @@ Existing test suites:
 | Service | Use Case | Command |
 |---------|----------|---------|
 | `g1-dev-linux` | Interactive Linux dev (`x86_64` or `arm64`, `config/cyclonedds_linux.xml`) | `docker compose up -d g1-dev-linux` |
+| `livox_driver` | Livox Mid-360 PointCloud2 + IMU driver (auto-started with `g1-dev-linux`) | `docker compose up -d livox_driver` |
 | `g1-dev-headless` | Headless build & test (Linux & macOS, `G1_HEADLESS=1`, no `CYCLONEDDS_URI`) | `docker compose up -d g1-dev-headless` |
 | `g1_simulator` | Mock publisher for testing (`G1_HEADLESS=1`) | Auto-runs `g1_mock_publisher.py` |
-| `g1_telemetry_listener` | Headless vis pipeline (`config/cyclonedds_linux.xml`) | Auto-runs launch file |
+| `g1_telemetry_listener` | Headless vis pipeline (`config/cyclonedds_linux.xml`, depends on `livox_driver`) | Auto-runs launch file |
 
 ---
 

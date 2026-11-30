@@ -8,6 +8,8 @@ services:
     image: g1-humble-dev:latest
     container_name: g1_dev_linux
     entrypoint: [ "/usr/local/bin/g1-entrypoint.sh" ]
+    depends_on:
+      - livox_driver
     network_mode: host                         # Shares host network namespace directly
     privileged: true                           # Grants root-level access for physical USB/Ethernet
     ipc: host                                  # Shares the host's IPC namespace for Zero-Copy /dev/shm
@@ -66,17 +68,65 @@ services:
     entrypoint: [ "/usr/local/bin/g1-entrypoint.sh" ]
     command: python3 /workspace/src/g1_cognitive_nodes/g1_cognitive_nodes/g1_mock_publisher.py
 
-  g1_telemetry_listener:
+  # --- Livox Mid-360 LiDAR Driver (Linux Host — auto-started with g1-dev-linux) ---
+  livox_driver:
     build:
       context: .
       dockerfile: .devcontainer/Dockerfile
+      network: host
+    image: g1-humble-dev:latest
+    container_name: g1_livox_driver
+    entrypoint: [ "/usr/local/bin/g1-entrypoint.sh" ]
     network_mode: host
+    ipc: host
+    restart: on-failure
     environment:
       - HOME=/workspace
       - ROS_LOG_DIR=/tmp
       - RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
       - CYCLONEDDS_URI=file:///workspace/config/cyclonedds_linux.xml
     volumes:
+      - /dev/shm:/dev/shm:rw
+      - ./config:/workspace/config:ro
+    command:
+      - ros2
+      - run
+      - livox_ros_driver2
+      - livox_ros_driver2_node
+      - --ros-args
+      - -r
+      - __node:=livox_lidar_publisher
+      - -p
+      - xfer_format:=0
+      - -p
+      - multi_topic:=0
+      - -p
+      - data_src:=0
+      - -p
+      - publish_freq:=10.0
+      - -p
+      - output_data_type:=0
+      - -p
+      - frame_id:=mid360_link
+      - -p
+      - user_config_path:=/workspace/config/MID360_config.json
+
+  g1_telemetry_listener:
+    build:
+      context: .
+      dockerfile: .devcontainer/Dockerfile
+    image: g1-humble-dev:latest
+    depends_on:
+      - livox_driver
+    network_mode: host
+    ipc: host
+    environment:
+      - HOME=/workspace
+      - ROS_LOG_DIR=/tmp
+      - RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+      - CYCLONEDDS_URI=file:///workspace/config/cyclonedds_linux.xml
+    volumes:
+      - /dev/shm:/dev/shm:rw
       - ./src:/workspace/src
       - ./config:/workspace/config
     entrypoint: [ "/usr/local/bin/g1-entrypoint.sh" ]

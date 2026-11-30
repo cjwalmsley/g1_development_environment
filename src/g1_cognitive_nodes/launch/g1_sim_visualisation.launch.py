@@ -40,8 +40,11 @@ def generate_launch_description():
 
     enable_livox_arg = DeclareLaunchArgument(
         "enable_livox",
-        default_value="true",
-        description="Launch livox_ros_driver2 for the Mid-360 LiDAR",
+        default_value="false",
+        description=(
+            "Launch livox_ros_driver2 in this launch file "
+            "(disabled by default; run by the livox_driver Docker Compose service)"
+        ),
     )
 
     # Locate the RViz config shipped with this package
