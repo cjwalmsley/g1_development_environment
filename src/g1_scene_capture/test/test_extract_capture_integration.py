@@ -543,3 +543,67 @@ class TestExtractCaptureIntegration:
 
         with pytest.raises(RuntimeError, match="d435_depth_optical_frame"):
             extract_main(["--bag", str(bag_dir), "--output", str(out_dir)])
+
+    def test_lidar_frame_override_and_tf_latest_fallback(self, tmp_path):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "override_bag"
+        out_dir = tmp_path / "raw_capture_override"
+        t_early = 1_700_000_000_000_000_000
+        t_tf = t_early + 100_000_000
+        t_late = t_early + 500_000_000
+
+        # Wider TF edge [t_early, t_late] on another link while pelvis->torso
+        # only exists at t_tf. Sensor messages at t_late with a non-empty
+        # header.frame_id must still resolve via --lidar-frame + TF fallback.
+        tf_static_msg = TFMessage(
+            transforms=[_make_tf("torso_link", "mid360_link", t_early, xyz=(0.1, 0.0, 0.4))]
+        )
+        tf_dyn_early = TFMessage(
+            transforms=[_make_tf("pelvis", "other_link", t_early, xyz=(1.0, 0.0, 0.0))]
+        )
+        tf_dyn_mid = TFMessage(
+            transforms=[_make_tf("pelvis", "torso_link", t_tf, xyz=(0.0, 0.0, 0.25))]
+        )
+        tf_dyn_late = TFMessage(
+            transforms=[_make_tf("pelvis", "other_link", t_late, xyz=(1.0, 0.0, 0.0))]
+        )
+
+        pts = np.array([[0.5, 0.0, 0.0, 10.0]], dtype=np.float32)
+        lidar_msg = _make_lidar_cloud("unmapped_driver_frame", t_late, pts)
+
+        imu_msg = Imu()
+        imu_msg.header.stamp = _stamp_from_ns(t_late)
+        imu_msg.header.frame_id = "unmapped_driver_frame"
+        imu_msg.linear_acceleration.z = 9.81
+
+        _write_bag(
+            str(bag_dir),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t_early),
+                ("/tf", "tf2_msgs/msg/TFMessage", tf_dyn_early, t_early),
+                ("/tf", "tf2_msgs/msg/TFMessage", tf_dyn_mid, t_tf),
+                ("/tf", "tf2_msgs/msg/TFMessage", tf_dyn_late, t_late),
+                ("/livox/lidar", "sensor_msgs/msg/PointCloud2", lidar_msg, t_late),
+                ("/livox/imu", "sensor_msgs/msg/Imu", imu_msg, t_late),
+            ],
+        )
+
+        rc = extract_main(
+            [
+                "--bag",
+                str(bag_dir),
+                "--output",
+                str(out_dir),
+                "--lidar-frame",
+                "mid360_link",
+            ]
+        )
+        assert rc == 0
+
+        meta = yaml.safe_load((out_dir / "metadata.yaml").read_text())
+        assert meta["lidar_summary"]["point_count"] == 1
+        assert meta["imu_summary"]["sample_count"] == 1
+        assert meta["tf_diagnostics"]["tf_clamped_count"] >= 2
+        points = np.load(out_dir / "lidar" / "points_pelvis.npy")
+        np.testing.assert_allclose(points[0], [0.6, 0.0, 0.65], atol=1e-5)

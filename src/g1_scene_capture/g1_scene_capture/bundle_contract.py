@@ -13,18 +13,30 @@ DEFAULT_DEPTH_OPTICAL_FRAME = "d435_depth_optical_frame"
 
 VALID_CAPTURE_MODES = ("static", "item")
 
+TOPIC_LIDAR = "/livox/lidar"
+TOPIC_IMU = "/livox/imu"
+TOPIC_JOINT_STATES = "/joint_states"
+TOPIC_TF = "/tf"
+TOPIC_TF_STATIC = "/tf_static"
+TOPIC_COLOR_IMAGE = "/camera/d435/color/image_raw"
+TOPIC_COLOR_INFO = "/camera/d435/color/camera_info"
+TOPIC_ALIGNED_DEPTH_IMAGE = "/camera/d435/aligned_depth_to_color/image_raw"
+TOPIC_ALIGNED_DEPTH_INFO = "/camera/d435/aligned_depth_to_color/camera_info"
+TOPIC_RAW_DEPTH_IMAGE = "/camera/d435/depth/image_rect_raw"
+TOPIC_RAW_DEPTH_INFO = "/camera/d435/depth/camera_info"
+
 CAPTURE_TOPICS = (
-    "/livox/lidar",
-    "/livox/imu",
-    "/camera/d435/color/image_raw",
-    "/camera/d435/color/camera_info",
-    "/camera/d435/aligned_depth_to_color/image_raw",
-    "/camera/d435/aligned_depth_to_color/camera_info",
-    "/camera/d435/depth/image_rect_raw",
-    "/camera/d435/depth/camera_info",
-    "/joint_states",
-    "/tf",
-    "/tf_static",
+    TOPIC_LIDAR,
+    TOPIC_IMU,
+    TOPIC_COLOR_IMAGE,
+    TOPIC_COLOR_INFO,
+    TOPIC_ALIGNED_DEPTH_IMAGE,
+    TOPIC_ALIGNED_DEPTH_INFO,
+    TOPIC_RAW_DEPTH_IMAGE,
+    TOPIC_RAW_DEPTH_INFO,
+    TOPIC_JOINT_STATES,
+    TOPIC_TF,
+    TOPIC_TF_STATIC,
 )
 
 KEY_KINEMATIC_FRAMES = (

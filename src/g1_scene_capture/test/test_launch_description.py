@@ -14,21 +14,9 @@ try:
 except ImportError:
     _HAS_LAUNCH_ROS = False
 
-_skip_reason = "ROS 2 launch / launch_ros not installed (run inside container)"
+from g1_scene_capture.bundle_contract import CAPTURE_TOPICS
 
-EXPECTED_TOPICS = {
-    "/livox/lidar",
-    "/livox/imu",
-    "/camera/d435/color/image_raw",
-    "/camera/d435/color/camera_info",
-    "/camera/d435/aligned_depth_to_color/image_raw",
-    "/camera/d435/aligned_depth_to_color/camera_info",
-    "/camera/d435/depth/image_rect_raw",
-    "/camera/d435/depth/camera_info",
-    "/joint_states",
-    "/tf",
-    "/tf_static",
-}
+_skip_reason = "ROS 2 launch / launch_ros not installed (run inside container)"
 
 
 def _load_launch_module():
@@ -90,7 +78,7 @@ class TestRecordWorkstationLaunch:
         cmd_parts = [_unwrap_text(part) for part in procs[0].cmd]
         assert cmd_parts[:4] == ["ros2", "bag", "record", "-o"]
         recorded_topics = set(cmd_parts[5:])
-        missing = EXPECTED_TOPICS - recorded_topics
+        missing = set(CAPTURE_TOPICS) - recorded_topics
         assert not missing, f"Missing topics in ros2 bag record: {sorted(missing)}"
 
     def test_timer_action_emits_shutdown_after_duration(self):

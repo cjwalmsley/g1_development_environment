@@ -2,6 +2,7 @@
 
 import argparse
 from bisect import bisect_left
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -22,6 +23,16 @@ from g1_scene_capture.bundle_contract import (
     KEY_KINEMATIC_FRAMES,
     RAW_CAPTURE_SCHEMA_VERSION,
     TARGET_ROOT_FRAME,
+    TOPIC_ALIGNED_DEPTH_IMAGE,
+    TOPIC_COLOR_IMAGE,
+    TOPIC_COLOR_INFO,
+    TOPIC_IMU,
+    TOPIC_JOINT_STATES,
+    TOPIC_LIDAR,
+    TOPIC_RAW_DEPTH_IMAGE,
+    TOPIC_RAW_DEPTH_INFO,
+    TOPIC_TF,
+    TOPIC_TF_STATIC,
     VALID_CAPTURE_MODES,
 )
 from g1_scene_capture.tf_math import (
@@ -33,17 +44,58 @@ from g1_scene_capture.tf_math import (
     transform_stamped_to_matrix,
 )
 
-TOPIC_LIDAR = "/livox/lidar"
-TOPIC_IMU = "/livox/imu"
-TOPIC_JOINT_STATES = "/joint_states"
-TOPIC_TF = "/tf"
-TOPIC_TF_STATIC = "/tf_static"
-TOPIC_COLOR_IMAGE = "/camera/d435/color/image_raw"
-TOPIC_COLOR_INFO = "/camera/d435/color/camera_info"
-TOPIC_ALIGNED_DEPTH_IMAGE = "/camera/d435/aligned_depth_to_color/image_raw"
-TOPIC_ALIGNED_DEPTH_INFO = "/camera/d435/aligned_depth_to_color/camera_info"
-TOPIC_RAW_DEPTH_IMAGE = "/camera/d435/depth/image_rect_raw"
-TOPIC_RAW_DEPTH_INFO = "/camera/d435/depth/camera_info"
+
+@dataclass
+class TfResolver:
+    """Resolve TF2 transforms from a populated buffer with clamping fallback."""
+
+    tf_buffer: tf2_ros.Buffer
+    tf_min_ns: Optional[int] = None
+    tf_max_ns: Optional[int] = None
+    clamped_count: int = 0
+    skipped_frames: List[str] = field(default_factory=list)
+
+    def lookup(
+        self, target_frame: str, source_frame: str, stamp_ns: int
+    ) -> Optional[np.ndarray]:
+        """Look up target<-source transform, clamping or falling back on edge cases."""
+        if source_frame == target_frame:
+            return np.eye(4, dtype=np.float64)
+
+        try:
+            tf_stamped = self.tf_buffer.lookup_transform(
+                target_frame, source_frame, Time(nanoseconds=int(stamp_ns))
+            )
+            return transform_stamped_to_matrix(tf_stamped)
+        except tf2_ros.ExtrapolationException:
+            fallback_times: List[Time] = []
+            if self.tf_min_ns is not None and self.tf_max_ns is not None:
+                clamped_ns = min(max(int(stamp_ns), self.tf_min_ns), self.tf_max_ns)
+                fallback_times.append(Time(nanoseconds=clamped_ns))
+            fallback_times.append(Time(nanoseconds=0))
+
+            for lookup_time in fallback_times:
+                try:
+                    tf_stamped = self.tf_buffer.lookup_transform(
+                        target_frame, source_frame, lookup_time
+                    )
+                    self.clamped_count += 1
+                    return transform_stamped_to_matrix(tf_stamped)
+                except tf2_ros.TransformException:
+                    continue
+        except tf2_ros.TransformException:
+            pass
+
+        if source_frame not in self.skipped_frames:
+            self.skipped_frames.append(source_frame)
+        return None
+
+    def to_diagnostics(self) -> Dict[str, object]:
+        """Serialize TF lookup diagnostics for metadata.yaml."""
+        return {
+            "tf_clamped_count": self.clamped_count,
+            "skipped_tf_frames": list(self.skipped_frames),
+        }
 
 
 def _stamp_to_ns(stamp) -> int:
@@ -67,7 +119,9 @@ def _camera_info_to_dict(msg) -> Dict[str, object]:
     }
 
 
-def _open_bag_reader(bag_path: Path) -> Tuple[rosbag2_py.SequentialReader, Dict[str, type]]:
+def _open_bag_reader(
+    bag_path: Path,
+) -> Tuple[rosbag2_py.SequentialReader, Dict[str, type]]:
     reader = rosbag2_py.SequentialReader()
     reader.open(
         rosbag2_py.StorageOptions(uri=str(bag_path), storage_id=""),
@@ -83,46 +137,92 @@ def _open_bag_reader(bag_path: Path) -> Tuple[rosbag2_py.SequentialReader, Dict[
     return reader, topic_types
 
 
-def _lookup_transform_matrix(
-    tf_buffer: tf2_ros.Buffer,
-    target_frame: str,
-    source_frame: str,
-    stamp_ns: int,
-    tf_min_ns: Optional[int],
-    tf_max_ns: Optional[int],
-    diagnostics: Dict[str, object],
-) -> Optional[np.ndarray]:
-    if source_frame == target_frame:
-        return np.eye(4, dtype=np.float64)
+def _scan_bag_metadata(bag_dir: Path):
+    """Populate TF2 buffer, count depth messages, and read CameraInfo from bag."""
+    reader, topic_types = _open_bag_reader(bag_dir)
+    tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=86400))
+    tf_min_ns: Optional[int] = None
+    tf_max_ns: Optional[int] = None
+    bag_min_ns: Optional[int] = None
+    bag_max_ns: Optional[int] = None
+    aligned_depth_count = 0
+    raw_depth_count = 0
+    color_info_msg = None
+    depth_info_msg = None
 
-    try:
-        tf_stamped = tf_buffer.lookup_transform(
-            target_frame,
-            source_frame,
-            Time(nanoseconds=int(stamp_ns)),
+    while reader.has_next():
+        topic, raw_data, bag_t_ns = reader.read_next()
+        bag_min_ns = bag_t_ns if bag_min_ns is None else min(bag_min_ns, bag_t_ns)
+        bag_max_ns = bag_t_ns if bag_max_ns is None else max(bag_max_ns, bag_t_ns)
+
+        msg_cls = topic_types.get(topic)
+        if msg_cls is None:
+            continue
+
+        if topic in (TOPIC_TF_STATIC, TOPIC_TF):
+            tf_msg = deserialize_message(raw_data, msg_cls)
+            for transform in tf_msg.transforms:
+                if topic == TOPIC_TF_STATIC:
+                    tf_buffer.set_transform_static(transform, "bag_extractor")
+                else:
+                    tf_buffer.set_transform(transform, "bag_extractor")
+                    t_ns = _stamp_to_ns(transform.header.stamp)
+                    tf_min_ns = t_ns if tf_min_ns is None else min(tf_min_ns, t_ns)
+                    tf_max_ns = t_ns if tf_max_ns is None else max(tf_max_ns, t_ns)
+        elif topic == TOPIC_ALIGNED_DEPTH_IMAGE:
+            aligned_depth_count += 1
+        elif topic == TOPIC_RAW_DEPTH_IMAGE:
+            raw_depth_count += 1
+        elif topic == TOPIC_COLOR_INFO:
+            color_info_msg = deserialize_message(raw_data, msg_cls)
+        elif topic == TOPIC_RAW_DEPTH_INFO:
+            depth_info_msg = deserialize_message(raw_data, msg_cls)
+    del reader
+
+    resolver = TfResolver(tf_buffer=tf_buffer, tf_min_ns=tf_min_ns, tf_max_ns=tf_max_ns)
+    ref_stamp_ns = (
+        (bag_min_ns + bag_max_ns) // 2
+        if bag_min_ns is not None and bag_max_ns is not None
+        else 0
+    )
+    return (
+        resolver,
+        ref_stamp_ns,
+        aligned_depth_count,
+        raw_depth_count,
+        color_info_msg,
+        depth_info_msg,
+    )
+
+
+def _select_depth_source(
+    aligned_count: int,
+    raw_count: int,
+    camera_intrinsics: Dict[str, Dict[str, object]],
+    resolver: TfResolver,
+) -> Tuple[str, Optional[str], Optional[np.ndarray]]:
+    if aligned_count > 0:
+        return "aligned", TOPIC_ALIGNED_DEPTH_IMAGE, None
+    if raw_count == 0:
+        return "none", None, None
+
+    if "color" not in camera_intrinsics or "depth" not in camera_intrinsics:
+        raise RuntimeError(
+            "Raw depth projection requires both color and depth CameraInfo messages"
         )
-        return transform_stamped_to_matrix(tf_stamped)
-    except tf2_ros.ExtrapolationException:
-        if tf_min_ns is not None and tf_max_ns is not None:
-            clamped_ns = min(max(int(stamp_ns), tf_min_ns), tf_max_ns)
-            lookup_time = Time(nanoseconds=clamped_ns)
-        else:
-            lookup_time = Time(nanoseconds=0)
-        try:
-            tf_stamped = tf_buffer.lookup_transform(
-                target_frame, source_frame, lookup_time
-            )
-            diagnostics["tf_clamped_count"] = int(diagnostics["tf_clamped_count"]) + 1
-            return transform_stamped_to_matrix(tf_stamped)
-        except tf2_ros.TransformException:
-            pass
-    except tf2_ros.TransformException:
-        pass
-
-    skipped = diagnostics["skipped_tf_frames"]
-    if source_frame not in skipped:
-        skipped.append(source_frame)
-    return None
+    color_opt_frame = (
+        str(camera_intrinsics["color"]["frame_id"]) or DEFAULT_COLOR_OPTICAL_FRAME
+    )
+    depth_opt_frame = (
+        str(camera_intrinsics["depth"]["frame_id"]) or DEFAULT_DEPTH_OPTICAL_FRAME
+    )
+    t_color_depth = resolver.lookup(color_opt_frame, depth_opt_frame, 0)
+    if t_color_depth is None:
+        raise RuntimeError(
+            f"Missing TF transform from '{depth_opt_frame}' to "
+            f"'{color_opt_frame}' required for raw depth projection"
+        )
+    return "raw_projected", TOPIC_RAW_DEPTH_IMAGE, t_color_depth
 
 
 def _extract_pointcloud_xyz_intensity(msg) -> Tuple[np.ndarray, Optional[np.ndarray]]:
@@ -162,6 +262,128 @@ def _find_nearest_color_frame(
     return color_frames[best_idx]
 
 
+def _save_lidar_outputs(
+    lidar_dir: Path,
+    points_chunks: List[np.ndarray],
+    intensity_chunks: List[np.ndarray],
+    frame_count: int,
+) -> Dict[str, object]:
+    all_points = (
+        np.concatenate(points_chunks, axis=0)
+        if points_chunks
+        else np.empty((0, 3), dtype=np.float32)
+    )
+    np.save(lidar_dir / "points_pelvis.npy", all_points)
+    has_intensities = bool(intensity_chunks)
+    if has_intensities:
+        np.save(
+            lidar_dir / "intensities.npy", np.concatenate(intensity_chunks, axis=0)
+        )
+    return {
+        "frame_count": frame_count,
+        "point_count": int(len(all_points)),
+        "has_intensity": has_intensities,
+    }
+
+
+def _save_imu_outputs(
+    imu_dir: Path,
+    stamps: List[int],
+    accel_sensor: List[np.ndarray],
+    accel_pelvis: List[np.ndarray],
+    gyro_sensor: List[np.ndarray],
+) -> Dict[str, object]:
+    if not stamps:
+        np.savez(
+            imu_dir / "samples.npz",
+            timestamps_ns=np.empty((0,), dtype=np.int64),
+            linear_acceleration_sensor=np.empty((0, 3), dtype=np.float64),
+            linear_acceleration_pelvis=np.empty((0, 3), dtype=np.float64),
+            angular_velocity_sensor=np.empty((0, 3), dtype=np.float64),
+        )
+        return {
+            "sample_count": 0,
+            "mean_linear_accel_pelvis": None,
+            "gravity_direction_pelvis": None,
+        }
+
+    acc_pelvis_arr = np.stack(accel_pelvis, axis=0)
+    mean_acc_pelvis = np.mean(acc_pelvis_arr, axis=0)
+    norm = float(np.linalg.norm(mean_acc_pelvis))
+    gravity_dir = (
+        (-mean_acc_pelvis / norm).tolist() if norm > 1e-9 else [0.0, 0.0, -1.0]
+    )
+    np.savez(
+        imu_dir / "samples.npz",
+        timestamps_ns=np.asarray(stamps, dtype=np.int64),
+        linear_acceleration_sensor=np.stack(accel_sensor, axis=0),
+        linear_acceleration_pelvis=acc_pelvis_arr,
+        angular_velocity_sensor=np.stack(gyro_sensor, axis=0),
+    )
+    return {
+        "sample_count": len(stamps),
+        "mean_linear_accel_pelvis": [float(v) for v in mean_acc_pelvis],
+        "gravity_direction_pelvis": [float(v) for v in gravity_dir],
+    }
+
+
+def _save_rgbd_outputs(
+    rgbd_dir: Path,
+    color_frames: List[Tuple[int, object]],
+    depth_frames: List[Tuple[int, object]],
+    color_info_msg,
+    depth_source: str,
+    camera_intrinsics: Dict[str, Dict[str, object]],
+    t_color_depth: Optional[np.ndarray],
+    resolver: TfResolver,
+    max_sync_delta_sec: float,
+    rgbd_stride: int,
+) -> int:
+    color_frames.sort(key=lambda item: item[0])
+    depth_frames.sort(key=lambda item: item[0])
+    color_stamps_ns = [item[0] for item in color_frames]
+    max_delta_ns = int(max_sync_delta_sec * 1_000_000_000)
+
+    rgbd_frame_count = 0
+    for depth_stamp_ns, depth_msg in depth_frames[::rgbd_stride]:
+        paired = _find_nearest_color_frame(
+            depth_stamp_ns, color_stamps_ns, color_frames, max_delta_ns
+        )
+        if paired is None:
+            continue
+        color_stamp_ns, color_msg = paired
+        color_frame_id = (
+            color_msg.header.frame_id
+            or (color_info_msg.header.frame_id if color_info_msg else "")
+            or DEFAULT_COLOR_OPTICAL_FRAME
+        )
+        t_pelvis_camera = resolver.lookup(
+            TARGET_ROOT_FRAME, color_frame_id, depth_stamp_ns
+        )
+        if t_pelvis_camera is None:
+            continue
+
+        rgb = decode_color_image(color_msg)
+        depth_m = decode_depth_image(depth_msg)
+        if depth_source == "raw_projected" and t_color_depth is not None:
+            depth_m = project_depth_to_color_frame(
+                depth_m,
+                camera_intrinsics["depth"],
+                camera_intrinsics["color"],
+                t_color_depth,
+            )
+        np.savez(
+            rgbd_dir / f"frame_{rgbd_frame_count:04d}.npz",
+            rgb=rgb,
+            depth_m=depth_m,
+            T_pelvis_camera=t_pelvis_camera,
+            color_stamp_ns=np.int64(color_stamp_ns),
+            depth_stamp_ns=np.int64(depth_stamp_ns),
+        )
+        rgbd_frame_count += 1
+    return rgbd_frame_count
+
+
 def extract_capture_bundle(
     bag_path: str,
     output_dir: str,
@@ -185,62 +407,14 @@ def extract_capture_bundle(
     if not bag_dir.exists():
         raise FileNotFoundError(f"Bag path does not exist: {bag_dir}")
 
-    # Pass 1: build TF2 buffer, count depth messages, and capture CameraInfo
-    reader1, topic_types = _open_bag_reader(bag_dir)
-    tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=86400))
-    tf_min_ns: Optional[int] = None
-    tf_max_ns: Optional[int] = None
-    bag_min_ns: Optional[int] = None
-    bag_max_ns: Optional[int] = None
-
-    aligned_depth_count = 0
-    raw_depth_count = 0
-    color_info_msg = None
-    depth_info_msg = None
-
-    while reader1.has_next():
-        topic, raw_data, bag_t_ns = reader1.read_next()
-        bag_min_ns = bag_t_ns if bag_min_ns is None else min(bag_min_ns, bag_t_ns)
-        bag_max_ns = bag_t_ns if bag_max_ns is None else max(bag_max_ns, bag_t_ns)
-
-        msg_cls = topic_types.get(topic)
-        if msg_cls is None:
-            continue
-
-        if topic in (TOPIC_TF_STATIC, TOPIC_TF):
-            tf_msg = deserialize_message(raw_data, msg_cls)
-            for transform in tf_msg.transforms:
-                if topic == TOPIC_TF_STATIC:
-                    tf_buffer.set_transform_static(transform, "bag_extractor")
-                else:
-                    tf_buffer.set_transform(transform, "bag_extractor")
-                    t_ns = _stamp_to_ns(transform.header.stamp)
-                    tf_min_ns = t_ns if tf_min_ns is None else min(tf_min_ns, t_ns)
-                    tf_max_ns = t_ns if tf_max_ns is None else max(tf_max_ns, t_ns)
-        elif topic == TOPIC_ALIGNED_DEPTH_IMAGE:
-            aligned_depth_count += 1
-        elif topic == TOPIC_RAW_DEPTH_IMAGE:
-            raw_depth_count += 1
-        elif topic == TOPIC_COLOR_INFO:
-            color_info_msg = deserialize_message(raw_data, msg_cls)
-        elif topic == TOPIC_RAW_DEPTH_INFO:
-            depth_info_msg = deserialize_message(raw_data, msg_cls)
-    del reader1
-
-    if aligned_depth_count > 0:
-        depth_source = "aligned"
-        active_depth_topic = TOPIC_ALIGNED_DEPTH_IMAGE
-    elif raw_depth_count > 0:
-        depth_source = "raw_projected"
-        active_depth_topic = TOPIC_RAW_DEPTH_IMAGE
-    else:
-        depth_source = "none"
-        active_depth_topic = None
-
-    diagnostics: Dict[str, object] = {
-        "tf_clamped_count": 0,
-        "skipped_tf_frames": [],
-    }
+    (
+        resolver,
+        ref_stamp_ns,
+        aligned_depth_count,
+        raw_depth_count,
+        color_info_msg,
+        depth_info_msg,
+    ) = _scan_bag_metadata(bag_dir)
 
     camera_intrinsics: Dict[str, Dict[str, object]] = {}
     if color_info_msg is not None:
@@ -248,34 +422,10 @@ def extract_capture_bundle(
     if depth_info_msg is not None:
         camera_intrinsics["depth"] = _camera_info_to_dict(depth_info_msg)
 
-    t_color_depth: Optional[np.ndarray] = None
-    if depth_source == "raw_projected":
-        if "color" not in camera_intrinsics or "depth" not in camera_intrinsics:
-            raise RuntimeError(
-                "Raw depth projection requires both color and depth CameraInfo messages"
-            )
-        color_opt_frame = (
-            str(camera_intrinsics["color"]["frame_id"]) or DEFAULT_COLOR_OPTICAL_FRAME
-        )
-        depth_opt_frame = (
-            str(camera_intrinsics["depth"]["frame_id"]) or DEFAULT_DEPTH_OPTICAL_FRAME
-        )
-        t_color_depth = _lookup_transform_matrix(
-            tf_buffer,
-            color_opt_frame,
-            depth_opt_frame,
-            0,
-            tf_min_ns,
-            tf_max_ns,
-            diagnostics,
-        )
-        if t_color_depth is None:
-            raise RuntimeError(
-                f"Missing TF transform from '{depth_opt_frame}' to "
-                f"'{color_opt_frame}' required for raw depth projection"
-            )
+    depth_source, active_depth_topic, t_color_depth = _select_depth_source(
+        aligned_depth_count, raw_depth_count, camera_intrinsics, resolver
+    )
 
-    # Pass 2: extract sensor data resolved into pelvis
     lidar_dir = out_dir / "lidar"
     rgbd_dir = out_dir / "rgbd"
     imu_dir = out_dir / "imu"
@@ -283,8 +433,7 @@ def extract_capture_bundle(
     rgbd_dir.mkdir(parents=True, exist_ok=True)
     imu_dir.mkdir(parents=True, exist_ok=True)
 
-    reader2, topic_types = _open_bag_reader(bag_dir)
-
+    reader, topic_types = _open_bag_reader(bag_dir)
     lidar_points_chunks: List[np.ndarray] = []
     lidar_intensity_chunks: List[np.ndarray] = []
     lidar_frame_count = 0
@@ -297,12 +446,11 @@ def extract_capture_bundle(
     joint_order: List[str] = []
     joint_samples: Dict[str, List[float]] = {}
     joint_sample_count = 0
-
     color_frames: List[Tuple[int, object]] = []
     depth_frames: List[Tuple[int, object]] = []
 
-    while reader2.has_next():
-        topic, raw_data, bag_t_ns = reader2.read_next()
+    while reader.has_next():
+        topic, raw_data, bag_t_ns = reader.read_next()
         msg_cls = topic_types.get(topic)
         if msg_cls is None:
             continue
@@ -310,21 +458,14 @@ def extract_capture_bundle(
         if topic == TOPIC_LIDAR:
             msg = deserialize_message(raw_data, msg_cls)
             stamp_ns = _stamp_to_ns(msg.header.stamp) or bag_t_ns
-            src_frame = lidar_frame_override or msg.header.frame_id or DEFAULT_LIDAR_FRAME
-            t_pelvis_lidar = _lookup_transform_matrix(
-                tf_buffer,
-                TARGET_ROOT_FRAME,
-                src_frame,
-                stamp_ns,
-                tf_min_ns,
-                tf_max_ns,
-                diagnostics,
+            src_frame = (
+                lidar_frame_override or msg.header.frame_id or DEFAULT_LIDAR_FRAME
             )
+            t_pelvis_lidar = resolver.lookup(TARGET_ROOT_FRAME, src_frame, stamp_ns)
             if t_pelvis_lidar is None:
                 continue
             xyz_sensor, intensity = _extract_pointcloud_xyz_intensity(msg)
             pts_pelvis = transform_points(xyz_sensor, t_pelvis_lidar)
-
             save_kwargs = {
                 "points_pelvis": pts_pelvis,
                 "T_pelvis_lidar": t_pelvis_lidar,
@@ -341,17 +482,9 @@ def extract_capture_bundle(
             msg = deserialize_message(raw_data, msg_cls)
             stamp_ns = _stamp_to_ns(msg.header.stamp) or bag_t_ns
             src_frame = (
-                msg.header.frame_id or lidar_frame_override or DEFAULT_LIDAR_FRAME
+                lidar_frame_override or msg.header.frame_id or DEFAULT_LIDAR_FRAME
             )
-            t_pelvis_imu = _lookup_transform_matrix(
-                tf_buffer,
-                TARGET_ROOT_FRAME,
-                src_frame,
-                stamp_ns,
-                tf_min_ns,
-                tf_max_ns,
-                diagnostics,
-            )
+            t_pelvis_imu = resolver.lookup(TARGET_ROOT_FRAME, src_frame, stamp_ns)
             if t_pelvis_imu is None:
                 continue
             acc_s = np.array(
@@ -370,10 +503,10 @@ def extract_capture_bundle(
                 ],
                 dtype=np.float64,
             )
-            acc_p = rotate_vectors(acc_s.reshape((1, 3)), t_pelvis_imu)[0]
             imu_stamps.append(stamp_ns)
             imu_accel_sensor.append(acc_s)
-            imu_accel_pelvis.append(acc_p)
+            acc_pelvis = rotate_vectors(acc_s.reshape((1, 3)), t_pelvis_imu)[0]
+            imu_accel_pelvis.append(acc_pelvis)
             imu_gyro_sensor.append(gyro_s)
 
         elif topic == TOPIC_JOINT_STATES:
@@ -387,133 +520,36 @@ def extract_capture_bundle(
 
         elif topic == TOPIC_COLOR_IMAGE:
             msg = deserialize_message(raw_data, msg_cls)
-            stamp_ns = _stamp_to_ns(msg.header.stamp) or bag_t_ns
-            color_frames.append((stamp_ns, msg))
+            color_frames.append((_stamp_to_ns(msg.header.stamp) or bag_t_ns, msg))
 
         elif active_depth_topic is not None and topic == active_depth_topic:
             msg = deserialize_message(raw_data, msg_cls)
-            stamp_ns = _stamp_to_ns(msg.header.stamp) or bag_t_ns
-            depth_frames.append((stamp_ns, msg))
-    del reader2
+            depth_frames.append((_stamp_to_ns(msg.header.stamp) or bag_t_ns, msg))
+    del reader
 
-    # Save accumulated LiDAR arrays
-    if lidar_points_chunks:
-        all_points = np.concatenate(lidar_points_chunks, axis=0)
-    else:
-        all_points = np.empty((0, 3), dtype=np.float32)
-    np.save(lidar_dir / "points_pelvis.npy", all_points)
-    has_intensities = bool(lidar_intensity_chunks)
-    if has_intensities:
-        np.save(
-            lidar_dir / "intensities.npy",
-            np.concatenate(lidar_intensity_chunks, axis=0),
-        )
+    lidar_summary = _save_lidar_outputs(
+        lidar_dir, lidar_points_chunks, lidar_intensity_chunks, lidar_frame_count
+    )
+    imu_summary = _save_imu_outputs(
+        imu_dir, imu_stamps, imu_accel_sensor, imu_accel_pelvis, imu_gyro_sensor
+    )
+    rgbd_frame_count = _save_rgbd_outputs(
+        rgbd_dir,
+        color_frames,
+        depth_frames,
+        color_info_msg,
+        depth_source,
+        camera_intrinsics,
+        t_color_depth,
+        resolver,
+        max_sync_delta_sec,
+        rgbd_stride,
+    )
 
-    # Save IMU samples & summary
-    if imu_stamps:
-        acc_pelvis_arr = np.stack(imu_accel_pelvis, axis=0)
-        mean_acc_pelvis = np.mean(acc_pelvis_arr, axis=0)
-        norm = float(np.linalg.norm(mean_acc_pelvis))
-        gravity_dir = (
-            (-mean_acc_pelvis / norm).tolist() if norm > 1e-9 else [0.0, 0.0, -1.0]
-        )
-        np.savez(
-            imu_dir / "samples.npz",
-            timestamps_ns=np.asarray(imu_stamps, dtype=np.int64),
-            linear_acceleration_sensor=np.stack(imu_accel_sensor, axis=0),
-            linear_acceleration_pelvis=acc_pelvis_arr,
-            angular_velocity_sensor=np.stack(imu_gyro_sensor, axis=0),
-        )
-        imu_summary = {
-            "sample_count": len(imu_stamps),
-            "mean_linear_accel_pelvis": [float(v) for v in mean_acc_pelvis],
-            "gravity_direction_pelvis": [float(v) for v in gravity_dir],
-        }
-    else:
-        np.savez(
-            imu_dir / "samples.npz",
-            timestamps_ns=np.empty((0,), dtype=np.int64),
-            linear_acceleration_sensor=np.empty((0, 3), dtype=np.float64),
-            linear_acceleration_pelvis=np.empty((0, 3), dtype=np.float64),
-            angular_velocity_sensor=np.empty((0, 3), dtype=np.float64),
-        )
-        imu_summary = {
-            "sample_count": 0,
-            "mean_linear_accel_pelvis": None,
-            "gravity_direction_pelvis": None,
-        }
-
-    # Pair and save RGB-D frames
-    color_frames.sort(key=lambda item: item[0])
-    depth_frames.sort(key=lambda item: item[0])
-    color_stamps_ns = [item[0] for item in color_frames]
-    max_delta_ns = int(max_sync_delta_sec * 1_000_000_000)
-
-    rgbd_frame_count = 0
-    for depth_stamp_ns, depth_msg in depth_frames[::rgbd_stride]:
-        paired = _find_nearest_color_frame(
-            depth_stamp_ns, color_stamps_ns, color_frames, max_delta_ns
-        )
-        if paired is None:
-            continue
-        color_stamp_ns, color_msg = paired
-        color_frame_id = (
-            color_msg.header.frame_id
-            or (color_info_msg.header.frame_id if color_info_msg else "")
-            or DEFAULT_COLOR_OPTICAL_FRAME
-        )
-        t_pelvis_camera = _lookup_transform_matrix(
-            tf_buffer,
-            TARGET_ROOT_FRAME,
-            color_frame_id,
-            depth_stamp_ns,
-            tf_min_ns,
-            tf_max_ns,
-            diagnostics,
-        )
-        if t_pelvis_camera is None:
-            continue
-
-        rgb = decode_color_image(color_msg)
-        depth_m = decode_depth_image(depth_msg)
-        if depth_source == "raw_projected" and t_color_depth is not None:
-            depth_m = project_depth_to_color_frame(
-                depth_m,
-                camera_intrinsics["depth"],
-                camera_intrinsics["color"],
-                t_color_depth,
-            )
-        np.savez(
-            rgbd_dir / f"frame_{rgbd_frame_count:04d}.npz",
-            rgb=rgb,
-            depth_m=depth_m,
-            T_pelvis_camera=t_pelvis_camera,
-            color_stamp_ns=np.int64(color_stamp_ns),
-            depth_stamp_ns=np.int64(depth_stamp_ns),
-        )
-        rgbd_frame_count += 1
-
-    # Aggregate median joint positions
     median_positions = [float(np.median(joint_samples[name])) for name in joint_order]
-    positions_by_name = dict(zip(joint_order, median_positions))
-
-    # Capture key kinematic transforms at median bag timestamp
-    if bag_min_ns is not None and bag_max_ns is not None:
-        ref_stamp_ns = (bag_min_ns + bag_max_ns) // 2
-    else:
-        ref_stamp_ns = 0
-
     kinematic_transforms: Dict[str, List[List[float]]] = {}
     for frame in KEY_KINEMATIC_FRAMES:
-        mat = _lookup_transform_matrix(
-            tf_buffer,
-            TARGET_ROOT_FRAME,
-            frame,
-            ref_stamp_ns,
-            tf_min_ns,
-            tf_max_ns,
-            diagnostics,
-        )
+        mat = resolver.lookup(TARGET_ROOT_FRAME, frame, ref_stamp_ns)
         if mat is not None:
             kinematic_transforms[frame] = mat.tolist()
 
@@ -538,16 +574,12 @@ def extract_capture_bundle(
             "sample_count": joint_sample_count,
             "names": joint_order,
             "median_positions": median_positions,
-            "positions_by_name": positions_by_name,
+            "positions_by_name": dict(zip(joint_order, median_positions)),
         },
         "imu_summary": imu_summary,
-        "lidar_summary": {
-            "frame_count": lidar_frame_count,
-            "point_count": int(len(all_points)),
-            "has_intensity": has_intensities,
-        },
+        "lidar_summary": lidar_summary,
         "rgbd_summary": rgbd_summary,
-        "tf_diagnostics": diagnostics,
+        "tf_diagnostics": resolver.to_diagnostics(),
     }
 
     with open(out_dir / "metadata.yaml", "w", encoding="utf-8") as handle:
@@ -575,7 +607,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--lidar-frame",
         default=None,
-        help="Optional LiDAR frame_id override (defaults to message header / mid360_link)",
+        help="Optional LiDAR frame_id override (defaults to message / mid360_link)",
     )
     parser.add_argument(
         "--max-sync-delta-sec",

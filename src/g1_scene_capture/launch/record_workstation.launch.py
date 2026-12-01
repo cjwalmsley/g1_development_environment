@@ -76,7 +76,7 @@ def generate_launch_description():
     lidar_frame_id_arg = DeclareLaunchArgument(
         "lidar_frame_id",
         default_value=DEFAULT_LIDAR_FRAME,
-        description="LiDAR frame ID override; publishes static TF from mid360_link if changed",
+        description="LiDAR frame ID override; publishes static TF if not mid360_link",
     )
 
     bag_output_expr = PythonExpression(
@@ -106,6 +106,20 @@ def generate_launch_description():
         executable="static_transform_publisher",
         name="lidar_frame_override_tf",
         arguments=[
+            "--x",
+            "0",
+            "--y",
+            "0",
+            "--z",
+            "0",
+            "--qx",
+            "0",
+            "--qy",
+            "0",
+            "--qz",
+            "0",
+            "--qw",
+            "1",
             "--frame-id",
             DEFAULT_LIDAR_FRAME,
             "--child-frame-id",
