@@ -74,3 +74,35 @@ install/
 /.config/ros.org/rqt_gui.ini
 docker/pc2-realsense/*.tar*
 .config/QtProject.conf
+
+# Host simulation virtual environments
+.venv/
+.venv-*/
+venv/
+
+# Exported G1 robot assets (URDF, MJCF, meshes)
+assets/g1_description/
+
+# Recorded ROS 2 bags and extracted raw capture bundles
+captures/
+scenes/**/bags/
+scenes/**/raw_capture/
+*.db3
+*.db3-shm
+*.db3-wal
+
+# Generated reconstruction / collision meshes (keep source meshes under src/ tracked)
+scenes/**/meshes/
+scenes/**/moveit/meshes/
+scenes/**/items/**/meshes/
+*.ply
+*.obj
+*.stl
+*.STL
+*.glb
+*.dae
+!src/**/meshes/**
+
+# Python test and bytecode caches
+__pycache__/
+.pytest_cache/
