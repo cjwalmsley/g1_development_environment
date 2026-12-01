@@ -399,6 +399,11 @@ def extract_capture_bundle(
         raise ValueError(
             f"Invalid capture mode '{mode}'; expected one of {VALID_CAPTURE_MODES}"
         )
+    normalized_item_name = item_name.strip() if item_name is not None else ""
+    if mode == "item" and not normalized_item_name:
+        raise ValueError(
+            "item_name must be a non-empty string when mode is 'item'"
+        )
     if rgbd_stride < 1:
         raise ValueError(f"rgbd_stride must be >= 1, got {rgbd_stride}")
 
@@ -565,7 +570,7 @@ def extract_capture_bundle(
         "schema_version": RAW_CAPTURE_SCHEMA_VERSION,
         "mode": mode,
         "scene_name": scene_name,
-        "item_name": item_name if mode == "item" else None,
+        "item_name": normalized_item_name if mode == "item" else None,
         "root_frame": TARGET_ROOT_FRAME,
         "depth_source": depth_source,
         "camera_intrinsics": camera_intrinsics,
@@ -603,7 +608,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Capture mode metadata label",
     )
     parser.add_argument("--scene-name", default=None, help="Optional scene name label")
-    parser.add_argument("--item-name", default=None, help="Optional item name label")
+    parser.add_argument(
+        "--item-name",
+        default=None,
+        help="Item name label (required when --mode is 'item')",
+    )
     parser.add_argument(
         "--lidar-frame",
         default=None,

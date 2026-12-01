@@ -607,3 +607,208 @@ class TestExtractCaptureIntegration:
         assert meta["tf_diagnostics"]["tf_clamped_count"] >= 2
         points = np.load(out_dir / "lidar" / "points_pelvis.npy")
         np.testing.assert_allclose(points[0], [0.6, 0.0, 0.65], atol=1e-5)
+
+    @pytest.mark.parametrize(
+        "extra_args",
+        [
+            [],
+            ["--item-name", ""],
+            ["--item-name", "   "],
+        ],
+    )
+    def test_item_mode_requires_non_empty_item_name(self, tmp_path, extra_args):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "item_missing_name_bag"
+        out_dir = tmp_path / "item_missing_name_out"
+        t0 = 1_700_000_000_000_000_000
+
+        tf_static_msg = TFMessage(
+            transforms=[_make_tf("pelvis", "torso_link", t0)]
+        )
+        _write_bag(
+            str(bag_dir),
+            [("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0)],
+        )
+
+        with pytest.raises(ValueError, match="item_name"):
+            extract_main(
+                [
+                    "--bag",
+                    str(bag_dir),
+                    "--output",
+                    str(out_dir),
+                    "--mode",
+                    "item",
+                    *extra_args,
+                ]
+            )
+        assert not out_dir.exists()
+
+    def test_item_mode_extraction_records_item_metadata_and_resolves_sensors(
+        self, tmp_path
+    ):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "item_happy_bag"
+        out_dir = tmp_path / "item_happy_out"
+        t0 = 1_700_000_000_000_000_000
+        t1 = t0 + 100_000_000
+
+        tf_static_msg = TFMessage(
+            transforms=[
+                _make_tf("pelvis", "torso_link", t0, xyz=(0.0, 0.0, 0.25)),
+                _make_tf("torso_link", "mid360_link", t0, xyz=(0.1, 0.0, 0.4)),
+                _make_tf("torso_link", "d435_link", t0, xyz=(0.05, 0.02, 0.35)),
+                _make_tf(
+                    "d435_link",
+                    "d435_color_optical_frame",
+                    t0,
+                    xyz=(0.0, 0.0, 0.0),
+                ),
+            ]
+        )
+
+        js_msg = JointState(name=["waist_yaw_joint"], position=[0.15])
+        js_msg.header.stamp = _stamp_from_ns(t1)
+
+        pts = np.array([[1.0, -0.5, 0.2, 55.0]], dtype=np.float32)
+        lidar_msg = _make_lidar_cloud("mid360_link", t1, pts)
+
+        imu_msg = Imu()
+        imu_msg.header.stamp = _stamp_from_ns(t1)
+        imu_msg.header.frame_id = "mid360_link"
+        imu_msg.linear_acceleration.z = 9.81
+
+        color_info = _make_camera_info(
+            "d435_color_optical_frame",
+            t0,
+            width=8,
+            height=6,
+            fx=500.0,
+            fy=500.0,
+            cx=4.0,
+            cy=3.0,
+        )
+        bgr = np.zeros((6, 8, 3), dtype=np.uint8)
+        bgr[3, 4] = [15, 45, 210]
+        color_msg = _make_color_image("d435_color_optical_frame", t1, bgr)
+
+        depth_mm = np.zeros((6, 8), dtype=np.uint16)
+        depth_mm[3, 4] = 1250
+        aligned_depth_msg = _make_depth_image_16uc1(
+            "d435_color_optical_frame", t1, depth_mm
+        )
+
+        _write_bag(
+            str(bag_dir),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                ("/joint_states", "sensor_msgs/msg/JointState", js_msg, t1),
+                ("/livox/lidar", "sensor_msgs/msg/PointCloud2", lidar_msg, t1),
+                ("/livox/imu", "sensor_msgs/msg/Imu", imu_msg, t1),
+                (
+                    "/camera/d435/color/camera_info",
+                    "sensor_msgs/msg/CameraInfo",
+                    color_info,
+                    t0,
+                ),
+                (
+                    "/camera/d435/color/image_raw",
+                    "sensor_msgs/msg/Image",
+                    color_msg,
+                    t1,
+                ),
+                (
+                    "/camera/d435/aligned_depth_to_color/image_raw",
+                    "sensor_msgs/msg/Image",
+                    aligned_depth_msg,
+                    t1,
+                ),
+            ],
+        )
+
+        rc = extract_main(
+            [
+                "--bag",
+                str(bag_dir),
+                "--output",
+                str(out_dir),
+                "--mode",
+                "item",
+                "--scene-name",
+                "conveyor_cell",
+                "--item-name",
+                "bread_roll",
+            ]
+        )
+        assert rc == 0
+
+        meta = yaml.safe_load((out_dir / "metadata.yaml").read_text())
+        assert meta["schema_version"] == 1
+        assert meta["mode"] == "item"
+        assert meta["scene_name"] == "conveyor_cell"
+        assert meta["item_name"] == "bread_roll"
+        assert meta["root_frame"] == "pelvis"
+        assert meta["depth_source"] == "aligned"
+        assert meta["joint_states"]["positions_by_name"][
+            "waist_yaw_joint"
+        ] == pytest.approx(0.15)
+
+        points = np.load(out_dir / "lidar" / "points_pelvis.npy")
+        np.testing.assert_allclose(points, [[1.1, -0.5, 0.85]], atol=1e-4)
+
+        imu_npz = np.load(out_dir / "imu" / "samples.npz")
+        np.testing.assert_allclose(
+            imu_npz["linear_acceleration_pelvis"][0], [0.0, 0.0, 9.81], atol=1e-4
+        )
+
+        rgbd_frame = np.load(out_dir / "rgbd" / "frame_0000.npz")
+        assert tuple(rgbd_frame["rgb"][3, 4]) == (210, 45, 15)
+        assert rgbd_frame["depth_m"][3, 4] == pytest.approx(1.25, abs=1e-4)
+        np.testing.assert_allclose(
+            rgbd_frame["T_pelvis_camera"][:3, 3], [0.05, 0.02, 0.60], atol=1e-5
+        )
+
+    def test_static_mode_omits_item_name_in_metadata(self, tmp_path):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "static_ignores_item_bag"
+        out_dir = tmp_path / "static_ignores_item_out"
+        t0 = 1_700_000_000_000_000_000
+        t1 = t0 + 100_000_000
+
+        tf_static_msg = TFMessage(
+            transforms=[_make_tf("pelvis", "mid360_link", t0)]
+        )
+        pts = np.array([[1.0, 0.0, 0.0, 10.0]], dtype=np.float32)
+        lidar_msg = _make_lidar_cloud("mid360_link", t1, pts)
+
+        _write_bag(
+            str(bag_dir),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                ("/livox/lidar", "sensor_msgs/msg/PointCloud2", lidar_msg, t1),
+            ],
+        )
+
+        rc = extract_main(
+            [
+                "--bag",
+                str(bag_dir),
+                "--output",
+                str(out_dir),
+                "--mode",
+                "static",
+                "--scene-name",
+                "conveyor_cell",
+                "--item-name",
+                "stale_item",
+            ]
+        )
+        assert rc == 0
+
+        meta = yaml.safe_load((out_dir / "metadata.yaml").read_text())
+        assert meta["mode"] == "static"
+        assert meta["scene_name"] == "conveyor_cell"
+        assert meta["item_name"] is None
