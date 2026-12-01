@@ -45,7 +45,6 @@ g1_development_environment/           # Git Repository Root
 ├── .bashrc                     # ROS 2 overlays & CycloneDDS env for docker exec shells
 ├── .env.example                # DISPLAY variable template for Linux hosts
 ├── AGENTS.md                   # Canonical AI coding agent reference
-├── GEMINI.md                   # Gemini context file
 └── README.md                   # This file
 ```
 
