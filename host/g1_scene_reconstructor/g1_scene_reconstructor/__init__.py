@@ -1,0 +1,86 @@
+"""Offline host scene reconstruction modules for the Unitree G1 workstation."""
+
+from g1_scene_reconstructor.conveyor_fit import fit_conveyor_belt
+from g1_scene_reconstructor.floor_grounding import fit_floor_and_ground_pelvis
+from g1_scene_reconstructor.fusion import (
+    backproject_rgbd_frame,
+    fuse_sensors,
+    run_bounded_point_to_plane_icp,
+    transfer_rgb_to_lidar,
+)
+from g1_scene_reconstructor.io import (
+    load_raw_capture,
+    load_scene_meta,
+    save_point_cloud_ply,
+    save_scene_meta,
+)
+from g1_scene_reconstructor.kinematics import (
+    compute_ankle_sole_points_pelvis,
+    compute_g1_link_transforms,
+)
+from g1_scene_reconstructor.pipeline import reconstruct_scene
+from g1_scene_reconstructor.preview import (
+    PreviewGeometries,
+    build_preview_geometries,
+    preview_scene,
+)
+from g1_scene_reconstructor.self_filter import (
+    build_g1_exclusion_volumes,
+    compute_self_exclusion_mask,
+    filter_g1_self_returns,
+)
+from g1_scene_reconstructor.types import (
+    CameraIntrinsics,
+    ConveyorBeltBox,
+    ConveyorFitConfig,
+    FloorConfig,
+    FloorModel,
+    FusedCloud,
+    FusionConfig,
+    RawCapture,
+    ReconstructionConfig,
+    ReconstructionResult,
+    RgbdFrame,
+    RoiBounds,
+    SceneMeta,
+    SelfFilterConfig,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "CameraIntrinsics",
+    "ConveyorBeltBox",
+    "ConveyorFitConfig",
+    "FloorConfig",
+    "FloorModel",
+    "FusedCloud",
+    "FusionConfig",
+    "PreviewGeometries",
+    "RawCapture",
+    "ReconstructionConfig",
+    "ReconstructionResult",
+    "RgbdFrame",
+    "RoiBounds",
+    "SceneMeta",
+    "SelfFilterConfig",
+    "__version__",
+    "backproject_rgbd_frame",
+    "build_g1_exclusion_volumes",
+    "build_preview_geometries",
+    "compute_ankle_sole_points_pelvis",
+    "compute_g1_link_transforms",
+    "compute_self_exclusion_mask",
+    "filter_g1_self_returns",
+    "fit_conveyor_belt",
+    "fit_floor_and_ground_pelvis",
+    "fuse_sensors",
+    "load_raw_capture",
+    "load_scene_meta",
+    "preview_scene",
+    "reconstruct_scene",
+    "run_bounded_point_to_plane_icp",
+    "save_point_cloud_ply",
+    "save_scene_meta",
+    "transfer_rgb_to_lidar",
+]

@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "g1-scene-reconstructor"
+version = "0.1.0"
+description = "Offline host GPU point-cloud reconstruction, floor grounding, conveyor fitting, and simulation export for the Unitree G1."
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "numpy",
+    "scipy",
+    "PyYAML",
+    "open3d",
+    "trimesh",
+    "coacd",
+    "mujoco",
+    "opencv-python",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "black",
+    "flake8",
+    "mypy",
+    "types-PyYAML",
+]
+
+[project.scripts]
+reconstruct-scene = "g1_scene_reconstructor.cli:reconstruct_scene_main"
+preview-scene = "g1_scene_reconstructor.cli:preview_scene_main"
+
+[tool.setuptools.packages.find]
+include = ["g1_scene_reconstructor*"]
+
+[tool.black]
+line-length = 88
+target-version = ["py312"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.12"
+sqlite_cache = false
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
