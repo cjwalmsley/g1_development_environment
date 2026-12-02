@@ -13,6 +13,7 @@ import pytest
 try:
     from ament_index_python.packages import get_package_share_directory
     from control_msgs.action import FollowJointTrajectory
+    from controller_manager_msgs.srv import ListControllers
     from moveit_msgs.action import MoveGroup
     from moveit_msgs.msg import (
         Constraints,
@@ -45,6 +46,14 @@ _skip_reason = (
 TEST_DOMAIN_ID = int(os.environ.get("G1_MOVEIT_TEST_DOMAIN_ID", "87"))
 STARTUP_TIMEOUT_SEC = 30.0
 EXPECTED_JOINT_COUNT = 43
+EXPECTED_CONTROLLERS = {
+    "joint_state_broadcaster",
+    "waist_controller",
+    "left_arm_controller",
+    "right_arm_controller",
+    "left_hand_controller",
+    "right_hand_controller",
+}
 
 
 def _tail_file(path, max_lines=60):
@@ -125,10 +134,36 @@ class TestMoveGroupIntegration:
     @pytest.fixture(scope="class")
     def move_group_session(self):
         """Launch g1_moveit in an isolated domain and yield connected clients."""
+        xml_fd, offline_xml_path = tempfile.mkstemp(
+            prefix="g1_offline_dds_", suffix=".xml"
+        )
+        os.close(xml_fd)
+        with open(offline_xml_path, "w") as xml_handle:
+            xml_handle.write(
+                '<?xml version="1.0" encoding="UTF-8" ?>\n'
+                '<CycloneDDS xmlns="https://cdds.io/config">\n'
+                '  <Domain id="any">\n'
+                "    <General><Interfaces>\n"
+                '      <NetworkInterface name="g1_offline_test0"/>\n'
+                "    </Interfaces></General>\n"
+                "    <Discovery><Peers>\n"
+                '      <Peer address="192.168.123.161"/>\n'
+                "    </Peers></Discovery>\n"
+                "  </Domain>\n"
+                "</CycloneDDS>\n"
+            )
+
         env = os.environ.copy()
         env["ROS_DOMAIN_ID"] = str(TEST_DOMAIN_ID)
+        env["CYCLONEDDS_URI"] = f"file://{offline_xml_path}"
+        env["ROS_LOCALHOST_ONLY"] = "0"
         env.setdefault("HOME", "/tmp")
         env.setdefault("ROS_LOG_DIR", "/tmp")
+
+        orig_cyclonedds_uri = os.environ.get("CYCLONEDDS_URI")
+        orig_localhost_only = os.environ.get("ROS_LOCALHOST_ONLY")
+        os.environ.pop("CYCLONEDDS_URI", None)
+        os.environ["ROS_LOCALHOST_ONLY"] = "1"
 
         log_fd, log_path = tempfile.mkstemp(prefix="g1_moveit_test_", suffix=".log")
         os.close(log_fd)
@@ -163,6 +198,9 @@ class TestMoveGroupIntegration:
             plan_client = node.create_client(GetMotionPlan, "/plan_kinematic_path")
             fk_client = node.create_client(GetPositionFK, "/compute_fk")
             ik_client = node.create_client(GetPositionIK, "/compute_ik")
+            list_ctrl_client = node.create_client(
+                ListControllers, "/controller_manager/list_controllers"
+            )
             move_client = ActionClient(node, MoveGroup, "/move_action")
             arm_ctrl_client = ActionClient(
                 node,
@@ -183,6 +221,7 @@ class TestMoveGroupIntegration:
                     and plan_client.wait_for_service(timeout_sec=0.5)
                     and fk_client.wait_for_service(timeout_sec=0.5)
                     and ik_client.wait_for_service(timeout_sec=0.5)
+                    and list_ctrl_client.wait_for_service(timeout_sec=0.5)
                     and move_client.wait_for_server(timeout_sec=0.5)
                     and arm_ctrl_client.wait_for_server(timeout_sec=0.5)
                 ):
@@ -218,6 +257,7 @@ class TestMoveGroupIntegration:
                 "plan_client": plan_client,
                 "fk_client": fk_client,
                 "ik_client": ik_client,
+                "list_ctrl_client": list_ctrl_client,
                 "move_client": move_client,
             }
         finally:
@@ -229,8 +269,38 @@ class TestMoveGroupIntegration:
                 ctx.shutdown()
             if proc is not None:
                 _terminate_process_group(proc)
+            if orig_cyclonedds_uri is None:
+                os.environ.pop("CYCLONEDDS_URI", None)
+            else:
+                os.environ["CYCLONEDDS_URI"] = orig_cyclonedds_uri
+            if orig_localhost_only is None:
+                os.environ.pop("ROS_LOCALHOST_ONLY", None)
+            else:
+                os.environ["ROS_LOCALHOST_ONLY"] = orig_localhost_only
+            if os.path.exists(offline_xml_path):
+                os.remove(offline_xml_path)
             if os.path.exists(log_path):
                 os.remove(log_path)
+
+    def test_all_six_controllers_active_under_localhost_only(
+        self, move_group_session
+    ):
+        node = move_group_session["node"]
+        executor = move_group_session["executor"]
+        list_ctrl_client = move_group_session["list_ctrl_client"]
+
+        deadline = time.monotonic() + 10.0
+        states = {}
+        while time.monotonic() < deadline:
+            fut = list_ctrl_client.call_async(ListControllers.Request())
+            res = _spin_future(node, executor, fut, timeout_sec=3.0)
+            states = {c.name: c.state for c in res.controller}
+            if all(states.get(name) == "active" for name in EXPECTED_CONTROLLERS):
+                break
+            time.sleep(0.25)
+
+        for name in sorted(EXPECTED_CONTROLLERS):
+            assert states.get(name) == "active", f"Controller states: {states}"
 
     def test_planning_scene_reports_all_43_joints(self, move_group_session):
         rs = _get_robot_state(

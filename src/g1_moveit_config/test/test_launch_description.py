@@ -9,7 +9,11 @@ import yaml
 try:
     from ament_index_python.packages import get_package_share_directory
     from launch import LaunchContext
-    from launch.actions import DeclareLaunchArgument
+    from launch.actions import (
+        DeclareLaunchArgument,
+        SetEnvironmentVariable,
+        UnsetEnvironmentVariable,
+    )
     from launch_ros.actions import Node as LaunchNode
     from moveit_configs_utils import MoveItConfigsBuilder
 
@@ -143,21 +147,19 @@ class TestMoveItLaunchAndRviz:
         assert ros2_ctrl_nodes[0].condition is not None
 
         spawners = by_pkg_exec.get(("controller_manager", "spawner"), [])
-        spawned_names = {
-            _unwrap_text(a)
-            for s in spawners
-            for a in (_node_attr(s, "arguments") or [])
-        }
-        assert spawned_names == {
+        assert len(spawners) == 1
+        spawned_args = [
+            _unwrap_text(a) for a in (_node_attr(spawners[0], "arguments") or [])
+        ]
+        assert spawned_args == [
             "joint_state_broadcaster",
             "waist_controller",
             "left_arm_controller",
             "right_arm_controller",
             "left_hand_controller",
             "right_hand_controller",
-        }
-        for s in spawners:
-            assert s.condition is not None
+        ]
+        assert spawners[0].condition is not None
 
         tf_nodes = by_pkg_exec.get(("tf2_ros", "static_transform_publisher"), [])
         assert len(tf_nodes) == 1
@@ -196,6 +198,9 @@ class TestMoveItLaunchAndRviz:
             for n in nodes
             if _node_attr(n, "executable") == "ros2_control_node"
         )
+        spawner_node = next(
+            n for n in nodes if _node_attr(n, "executable") == "spawner"
+        )
 
         ctx_default = LaunchContext()
         ctx_default.launch_configurations.update(
@@ -209,6 +214,7 @@ class TestMoveItLaunchAndRviz:
         assert loader_node.condition.evaluate(ctx_default) is False
         assert rviz_node.condition.evaluate(ctx_default) is True
         assert ctrl_node.condition.evaluate(ctx_default) is True
+        assert spawner_node.condition.evaluate(ctx_default) is True
 
         ctx_scene = LaunchContext()
         ctx_scene.launch_configurations.update(
@@ -222,6 +228,7 @@ class TestMoveItLaunchAndRviz:
         assert loader_node.condition.evaluate(ctx_scene) is True
         assert rviz_node.condition.evaluate(ctx_scene) is False
         assert ctrl_node.condition.evaluate(ctx_scene) is False
+        assert spawner_node.condition.evaluate(ctx_scene) is False
 
     def test_allow_trajectory_execution_decoupled_from_fake_controllers(self):
         ld = _load_launch_module().generate_launch_description()
@@ -257,3 +264,157 @@ class TestMoveItLaunchAndRviz:
             {"use_fake_controllers": "true", "allow_trajectory_execution": "false"}
         )
         assert eval_param(ctx_plan_only) == "false"
+
+    def test_offline_cyclonedds_interface_falls_back_to_localhost(
+        self, tmp_path, monkeypatch
+    ):
+        xml_path = tmp_path / "cyclonedds_offline.xml"
+        xml_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<CycloneDDS xmlns="https://cdds.io/config">\n'
+            '  <Domain id="any">\n'
+            "    <General><Interfaces>\n"
+            '      <NetworkInterface name="g1_missing_nic0"/>\n'
+            "    </Interfaces></General>\n"
+            "    <Discovery><Peers>\n"
+            '      <Peer address="192.168.123.161"/>\n'
+            "    </Peers></Discovery>\n"
+            "  </Domain>\n"
+            "</CycloneDDS>\n"
+        )
+        monkeypatch.setenv("CYCLONEDDS_URI", f"file://{xml_path}")
+        monkeypatch.delenv("ROS_LOCALHOST_ONLY", raising=False)
+
+        ld = _load_launch_module().generate_launch_description()
+        unset_names = [
+            _unwrap_text(e.name)
+            for e in ld.entities
+            if isinstance(e, UnsetEnvironmentVariable)
+        ]
+        set_vars = {
+            _unwrap_text(e.name): _unwrap_text(e.value)
+            for e in ld.entities
+            if isinstance(e, SetEnvironmentVariable)
+        }
+        assert "CYCLONEDDS_URI" in unset_names
+        assert set_vars.get("ROS_LOCALHOST_ONLY") == "1"
+
+    def _write_cyclonedds_xml(self, path, interfaces, peers):
+        iface_xml = "\n".join(
+            f'      <NetworkInterface name="{iface}"/>' for iface in interfaces
+        )
+        peer_xml = "\n".join(f'      <Peer address="{peer}"/>' for peer in peers)
+        path.write_text(
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<CycloneDDS xmlns="https://cdds.io/config">\n'
+            '  <Domain id="any">\n'
+            f"    <General><Interfaces>\n{iface_xml}\n    </Interfaces></General>\n"
+            f"    <Discovery><Peers>\n{peer_xml}\n    </Peers></Discovery>\n"
+            "  </Domain>\n"
+            "</CycloneDDS>\n"
+        )
+
+    def _install_stub_ping(self, tmp_path, monkeypatch, exit_code):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        log_path = tmp_path / "ping_calls.log"
+        ping_script = bin_dir / "ping"
+        ping_script.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s\\n" "$*" >> "{log_path}"\n'
+            f"exit {exit_code}\n"
+        )
+        ping_script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        return log_path
+
+    def _env_actions_by_type(self, ld):
+        unset_names = [
+            _unwrap_text(e.name)
+            for e in ld.entities
+            if isinstance(e, UnsetEnvironmentVariable)
+        ]
+        set_vars = {
+            _unwrap_text(e.name): _unwrap_text(e.value)
+            for e in ld.entities
+            if isinstance(e, SetEnvironmentVariable)
+        }
+        return unset_names, set_vars
+
+    def test_online_interface_with_unreachable_peer_falls_back_to_localhost(
+        self, tmp_path, monkeypatch
+    ):
+        xml_path = tmp_path / "cyclonedds_unreachable.xml"
+        self._write_cyclonedds_xml(xml_path, ["lo"], ["127.0.0.1", "192.0.2.1"])
+        ping_log = self._install_stub_ping(tmp_path, monkeypatch, exit_code=1)
+        monkeypatch.setenv("CYCLONEDDS_URI", f"file://{xml_path}")
+        monkeypatch.delenv("ROS_LOCALHOST_ONLY", raising=False)
+
+        ld = _load_launch_module().generate_launch_description()
+        unset_names, set_vars = self._env_actions_by_type(ld)
+
+        assert "CYCLONEDDS_URI" in unset_names
+        assert set_vars.get("ROS_LOCALHOST_ONLY") == "1"
+        logged = ping_log.read_text() if ping_log.exists() else ""
+        assert "192.0.2.1" in logged
+        assert "127.0.0.1" not in logged
+
+    def test_offline_interface_skips_peer_ping_check(self, tmp_path, monkeypatch):
+        xml_path = tmp_path / "cyclonedds_down.xml"
+        self._write_cyclonedds_xml(
+            xml_path, ["g1_missing_nic0"], ["192.168.123.161"]
+        )
+        ping_log = self._install_stub_ping(tmp_path, monkeypatch, exit_code=0)
+        monkeypatch.setenv("CYCLONEDDS_URI", f"file://{xml_path}")
+        monkeypatch.delenv("ROS_LOCALHOST_ONLY", raising=False)
+
+        ld = _load_launch_module().generate_launch_description()
+        unset_names, set_vars = self._env_actions_by_type(ld)
+
+        assert "CYCLONEDDS_URI" in unset_names
+        assert set_vars.get("ROS_LOCALHOST_ONLY") == "1"
+        assert not ping_log.exists() or ping_log.read_text() == ""
+
+    def test_online_interface_and_reachable_peer_keeps_cyclonedds_uri(
+        self, tmp_path, monkeypatch
+    ):
+        xml_path = tmp_path / "cyclonedds_online.xml"
+        self._write_cyclonedds_xml(
+            xml_path, ["lo"], ["127.0.0.1", "192.168.123.161"]
+        )
+        ping_log = self._install_stub_ping(tmp_path, monkeypatch, exit_code=0)
+        monkeypatch.setenv("CYCLONEDDS_URI", f"file://{xml_path}")
+        monkeypatch.delenv("ROS_LOCALHOST_ONLY", raising=False)
+
+        ld = _load_launch_module().generate_launch_description()
+        unset_names, set_vars = self._env_actions_by_type(ld)
+
+        assert "CYCLONEDDS_URI" not in unset_names
+        assert "ROS_LOCALHOST_ONLY" not in set_vars
+        assert "192.168.123.161" in ping_log.read_text()
+
+    def test_unset_cyclonedds_uri_leaves_environment_untouched(self, monkeypatch):
+        monkeypatch.delenv("CYCLONEDDS_URI", raising=False)
+        monkeypatch.delenv("ROS_LOCALHOST_ONLY", raising=False)
+
+        ld = _load_launch_module().generate_launch_description()
+        unset_names, set_vars = self._env_actions_by_type(ld)
+
+        assert "CYCLONEDDS_URI" not in unset_names
+        assert "ROS_LOCALHOST_ONLY" not in set_vars
+
+    def test_ros_humble_default_localhost_zero_is_switched_to_one_on_fallback(
+        self, tmp_path, monkeypatch
+    ):
+        xml_path = tmp_path / "cyclonedds_override.xml"
+        self._write_cyclonedds_xml(
+            xml_path, ["g1_missing_nic0"], ["192.168.123.161"]
+        )
+        monkeypatch.setenv("CYCLONEDDS_URI", f"file://{xml_path}")
+        monkeypatch.setenv("ROS_LOCALHOST_ONLY", "0")
+
+        ld = _load_launch_module().generate_launch_description()
+        unset_names, set_vars = self._env_actions_by_type(ld)
+
+        assert "CYCLONEDDS_URI" in unset_names
+        assert set_vars.get("ROS_LOCALHOST_ONLY") == "1"

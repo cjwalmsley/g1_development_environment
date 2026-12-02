@@ -3,8 +3,14 @@
 import os
 
 from ament_index_python.packages import get_package_share_directory
+from g1_moveit_config.dds_env import check_cyclonedds_online
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import (
+    DeclareLaunchArgument,
+    LogInfo,
+    SetEnvironmentVariable,
+    UnsetEnvironmentVariable,
+)
 from launch.conditions import IfCondition
 from launch.substitutions import (
     EqualsSubstitution,
@@ -129,23 +135,20 @@ def generate_launch_description():
         ],
     )
 
-    controller_spawners = [
-        Node(
-            package="controller_manager",
-            executable="spawner",
-            arguments=[controller_name],
-            output="screen",
-            condition=IfCondition(use_fake_controllers),
-        )
-        for controller_name in (
+    controller_spawner_node = Node(
+        package="controller_manager",
+        executable="spawner",
+        arguments=[
             "joint_state_broadcaster",
             "waist_controller",
             "left_arm_controller",
             "right_arm_controller",
             "left_hand_controller",
             "right_hand_controller",
-        )
-    ]
+        ],
+        output="screen",
+        condition=IfCondition(use_fake_controllers),
+    )
 
     move_group_node = Node(
         package="moveit_ros_move_group",
@@ -181,8 +184,18 @@ def generate_launch_description():
         ],
     )
 
+    dds_env_actions = []
+    dds_online, dds_reason = check_cyclonedds_online()
+    if not dds_online:
+        dds_env_actions.append(
+            LogInfo(msg=f"[g1-dds] {dds_reason}; falling back to localhost-only DDS")
+        )
+        dds_env_actions.append(UnsetEnvironmentVariable("CYCLONEDDS_URI"))
+        dds_env_actions.append(SetEnvironmentVariable("ROS_LOCALHOST_ONLY", "1"))
+
     return LaunchDescription(
         [
+            *dds_env_actions,
             use_rviz_arg,
             use_fake_controllers_arg,
             allow_trajectory_execution_arg,
@@ -193,7 +206,7 @@ def generate_launch_description():
             fallback_world_tf_node,
             planning_scene_loader_node,
             ros2_control_node,
-            *controller_spawners,
+            controller_spawner_node,
             move_group_node,
             rviz_node,
         ]
