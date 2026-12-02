@@ -130,9 +130,9 @@ def generate_launch_description():
         output="screen",
         condition=IfCondition(use_fake_controllers),
         parameters=[
-            moveit_config.robot_description,
             os.path.join(pkg_share, "config", "ros2_controllers.yaml"),
         ],
+        remappings=[("~/robot_description", "/robot_description")],
     )
 
     controller_spawner_node = Node(

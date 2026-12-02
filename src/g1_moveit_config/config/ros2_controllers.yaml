@@ -31,6 +31,7 @@ waist_controller:
     state_interfaces:
       - position
       - velocity
+    allow_nonzero_velocity_at_trajectory_end: false
 
 left_arm_controller:
   ros__parameters:
@@ -47,6 +48,7 @@ left_arm_controller:
     state_interfaces:
       - position
       - velocity
+    allow_nonzero_velocity_at_trajectory_end: false
 
 right_arm_controller:
   ros__parameters:
@@ -63,6 +65,7 @@ right_arm_controller:
     state_interfaces:
       - position
       - velocity
+    allow_nonzero_velocity_at_trajectory_end: false
 
 left_hand_controller:
   ros__parameters:
@@ -79,6 +82,7 @@ left_hand_controller:
     state_interfaces:
       - position
       - velocity
+    allow_nonzero_velocity_at_trajectory_end: false
 
 right_hand_controller:
   ros__parameters:
@@ -95,3 +99,4 @@ right_hand_controller:
     state_interfaces:
       - position
       - velocity
+    allow_nonzero_velocity_at_trajectory_end: false
