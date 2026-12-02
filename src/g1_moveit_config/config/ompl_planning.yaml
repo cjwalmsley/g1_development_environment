@@ -34,6 +34,7 @@ waist:
     - RRTstar
     - BKPIECE
     - PRMstar
+  projection_evaluator: joints(waist_yaw_joint,waist_pitch_joint)
 
 left_arm:
   default_planner_config: RRTConnect
@@ -42,6 +43,7 @@ left_arm:
     - RRTstar
     - BKPIECE
     - PRMstar
+  projection_evaluator: joints(left_shoulder_pitch_joint,left_shoulder_roll_joint)
   longest_valid_segment_fraction: 0.005
 
 right_arm:
@@ -51,6 +53,7 @@ right_arm:
     - RRTstar
     - BKPIECE
     - PRMstar
+  projection_evaluator: joints(right_shoulder_pitch_joint,right_shoulder_roll_joint)
   longest_valid_segment_fraction: 0.005
 
 left_hand:
@@ -72,4 +75,5 @@ upper_body:
     - RRTstar
     - BKPIECE
     - PRMstar
+  projection_evaluator: joints(waist_yaw_joint,left_shoulder_pitch_joint,right_shoulder_pitch_joint)
   longest_valid_segment_fraction: 0.005

@@ -40,6 +40,11 @@ def generate_launch_description():
         default_value="true",
         description="Launch ros2_control mock controllers for offline simulation",
     )
+    allow_trajectory_execution_arg = DeclareLaunchArgument(
+        "allow_trajectory_execution",
+        default_value="true",
+        description="Allow MoveIt move_group to execute planned trajectories",
+    )
     scene_arg = DeclareLaunchArgument(
         "scene",
         default_value="",
@@ -58,6 +63,7 @@ def generate_launch_description():
 
     use_rviz = LaunchConfiguration("use_rviz")
     use_fake_controllers = LaunchConfiguration("use_fake_controllers")
+    allow_trajectory_execution = LaunchConfiguration("allow_trajectory_execution")
     scene = LaunchConfiguration("scene")
     scenes_root = LaunchConfiguration("scenes_root")
     rviz_config = LaunchConfiguration("rviz_config")
@@ -149,7 +155,7 @@ def generate_launch_description():
             moveit_config.to_dict(),
             {
                 "publish_robot_description_semantic": True,
-                "allow_trajectory_execution": use_fake_controllers,
+                "allow_trajectory_execution": allow_trajectory_execution,
                 "publish_planning_scene": True,
                 "publish_geometry_updates": True,
                 "publish_state_updates": True,
@@ -179,6 +185,7 @@ def generate_launch_description():
         [
             use_rviz_arg,
             use_fake_controllers_arg,
+            allow_trajectory_execution_arg,
             scene_arg,
             scenes_root_arg,
             rviz_config_arg,

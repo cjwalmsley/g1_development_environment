@@ -107,6 +107,7 @@ class TestMoveItLaunchAndRviz:
         }
         assert args["use_rviz"] == "true"
         assert args["use_fake_controllers"] == "true"
+        assert args["allow_trajectory_execution"] == "true"
         assert args["scene"] == ""
         assert args["scenes_root"] == "/workspace/captures"
         assert args["rviz_config"].endswith("config/moveit.rviz")
@@ -221,3 +222,38 @@ class TestMoveItLaunchAndRviz:
         assert loader_node.condition.evaluate(ctx_scene) is True
         assert rviz_node.condition.evaluate(ctx_scene) is False
         assert ctrl_node.condition.evaluate(ctx_scene) is False
+
+    def test_allow_trajectory_execution_decoupled_from_fake_controllers(self):
+        ld = _load_launch_module().generate_launch_description()
+        nodes = [e for e in ld.entities if isinstance(e, LaunchNode)]
+        move_group_node = next(
+            n for n in nodes if _node_attr(n, "package") == "moveit_ros_move_group"
+        )
+        raw_params = _node_attr(move_group_node, "parameters") or []
+        exec_param = None
+        for entry in raw_params:
+            if not isinstance(entry, dict):
+                continue
+            for key, val in entry.items():
+                if _unwrap_text(key) == "allow_trajectory_execution":
+                    exec_param = val
+                    break
+        assert exec_param is not None, "Missing allow_trajectory_execution parameter"
+
+        def eval_param(ctx):
+            parts = exec_param if isinstance(exec_param, (list, tuple)) else [exec_param]
+            return "".join(
+                p.perform(ctx) if hasattr(p, "perform") else str(p) for p in parts
+            )
+
+        ctx_real = LaunchContext()
+        ctx_real.launch_configurations.update(
+            {"use_fake_controllers": "false", "allow_trajectory_execution": "true"}
+        )
+        assert eval_param(ctx_real) == "true"
+
+        ctx_plan_only = LaunchContext()
+        ctx_plan_only.launch_configurations.update(
+            {"use_fake_controllers": "true", "allow_trajectory_execution": "false"}
+        )
+        assert eval_param(ctx_plan_only) == "false"

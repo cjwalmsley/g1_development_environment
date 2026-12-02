@@ -341,8 +341,23 @@ class TestMoveItConfigs:
         assert "AddTimeOptimalParameterization" in ompl["request_adapters"]
         for planner in ("RRTConnect", "RRTstar", "BKPIECE", "PRMstar"):
             assert planner in ompl["planner_configs"]
-        for group in EXPECTED_GROUP_JOINTS:
+        for group, expected_joints in EXPECTED_GROUP_JOINTS.items():
             assert group in ompl, f"Missing group '{group}' in ompl_planning.yaml"
+            group_cfg = ompl[group]
+            if "BKPIECE" in group_cfg["planner_configs"]:
+                assert "projection_evaluator" in group_cfg, (
+                    f"Group '{group}' enables BKPIECE without projection_evaluator"
+                )
+                proj = group_cfg["projection_evaluator"]
+                prefix = "joints("
+                assert proj.startswith(prefix) and proj.endswith(")"), (
+                    f"Unexpected projection_evaluator format for '{group}': {proj}"
+                )
+                proj_joints = proj[len(prefix):-1].split(",")
+                assert len(proj_joints) >= 2
+                assert all(j in expected_joints for j in proj_joints), (
+                    f"Invalid projection joints for '{group}': {proj_joints}"
+                )
 
     def test_moveit_and_ros2_controllers_match(self):
         moveit_ctrl = _load_yaml_file("moveit_controllers.yaml")
