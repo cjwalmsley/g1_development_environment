@@ -80,7 +80,7 @@ EXPECTED_GROUP_JOINTS["upper_body"] = (
 
 
 def _parse_urdf():
-    """Return URDF robot name, links, joints, and parent-child maps."""
+    """Return URDF robot name, links, joints, and child->(joint, parent) map."""
     root = ET.parse(_URDF_PATH).getroot()
     robot_name = root.attrib["name"]
     links = {}
@@ -91,7 +91,6 @@ def _parse_urdf():
         }
 
     joints = {}
-    children_by_parent = {}
     parent_by_child = {}
     for joint in root.findall("joint"):
         name = joint.attrib["name"]
@@ -105,7 +104,6 @@ def _parse_urdf():
                 "lower": float(limit_el.attrib["lower"]),
                 "upper": float(limit_el.attrib["upper"]),
                 "velocity": float(limit_el.attrib["velocity"]),
-                "effort": float(limit_el.attrib["effort"]),
             }
         joints[name] = {
             "type": jtype,
@@ -113,9 +111,8 @@ def _parse_urdf():
             "child": child,
             "limits": limits,
         }
-        children_by_parent.setdefault(parent, []).append((name, child))
         parent_by_child[child] = (name, parent)
-    return robot_name, links, joints, children_by_parent, parent_by_child
+    return robot_name, links, joints, parent_by_child
 
 
 def _resolve_chain(base_link, tip_link, parent_by_child, joints):
@@ -149,7 +146,9 @@ def _resolve_group_active_joints(group_name, groups_by_name, parent_by_child, jo
             if jname not in resolved:
                 resolved.append(jname)
     for j in group.joints:
-        assert j.name in joints, f"Unknown URDF joint '{j.name}' in group '{group_name}'"
+        assert j.name in joints, (
+            f"Unknown URDF joint '{j.name}' in group '{group_name}'"
+        )
         if joints[j.name]["type"] != "fixed" and j.name not in resolved:
             resolved.append(j.name)
     for sg in group.subgroups:
@@ -172,7 +171,6 @@ class TestSRDF:
             self.robot_name,
             self.links,
             self.joints,
-            self.children_by_parent,
             self.parent_by_child,
         ) = _parse_urdf()
         self.srdf = SRDF.from_xml_file(SRDF_PATH)
@@ -185,7 +183,7 @@ class TestSRDF:
         assert vjs[0].parent_frame == "world"
         assert vjs[0].type == "fixed"
 
-    def test_planning_groups_resolve_against_urdf(self):
+    def test_planning_groups_and_passive_joints_resolve_against_urdf(self):
         for group_name, expected_joints in EXPECTED_GROUP_JOINTS.items():
             assert group_name in self.groups, f"Missing group '{group_name}'"
             resolved = _resolve_group_active_joints(
@@ -195,40 +193,41 @@ class TestSRDF:
                 f"Group '{group_name}' mismatch: {resolved} != {expected_joints}"
             )
 
-        left_chain_links, _ = _resolve_chain(
-            self.groups["left_arm"].chains[0].base_link,
-            self.groups["left_arm"].chains[0].tip_link,
-            self.parent_by_child,
-            self.joints,
-        )
-        assert left_chain_links[-1] == "left_hand_palm_link"
+        for side in ("left", "right"):
+            chain = self.groups[f"{side}_arm"].chains[0]
+            chain_links, _ = _resolve_chain(
+                chain.base_link, chain.tip_link, self.parent_by_child, self.joints
+            )
+            assert chain_links[-1] == f"{side}_hand_palm_link"
 
-        right_chain_links, _ = _resolve_chain(
-            self.groups["right_arm"].chains[0].base_link,
-            self.groups["right_arm"].chains[0].tip_link,
-            self.parent_by_child,
-            self.joints,
-        )
-        assert right_chain_links[-1] == "right_hand_palm_link"
+        expected_passive = {
+            jname
+            for jname, info in self.joints.items()
+            if info["type"] != "fixed"
+            and any(k in jname for k in ("_hip_", "_knee_", "_ankle_"))
+        }
+        passive_names = {pj.name for pj in self.srdf.passive_joints}
+        assert passive_names == expected_passive
+        for jname in passive_names:
+            assert jname in self.joints
 
     def test_end_effectors(self):
         eefs = {e.name: e for e in self.srdf.end_effectors}
-        assert "left_hand_eef" in eefs
-        assert eefs["left_hand_eef"].parent_link == "left_hand_palm_link"
-        assert eefs["left_hand_eef"].group == "left_hand"
-        assert eefs["left_hand_eef"].parent_group == "left_arm"
-
-        assert "right_hand_eef" in eefs
-        assert eefs["right_hand_eef"].parent_link == "right_hand_palm_link"
-        assert eefs["right_hand_eef"].group == "right_hand"
-        assert eefs["right_hand_eef"].parent_group == "right_arm"
+        for side in ("left", "right"):
+            eef_name = f"{side}_hand_eef"
+            assert eef_name in eefs
+            assert eefs[eef_name].parent_link == f"{side}_hand_palm_link"
+            assert eefs[eef_name].group == f"{side}_hand"
+            assert eefs[eef_name].parent_group == f"{side}_arm"
 
     def test_home_group_states_valid_and_within_limits(self):
         home_states = {
             gs.group: gs for gs in self.srdf.group_states if gs.name == "home"
         }
         for group_name, expected_joints in EXPECTED_GROUP_JOINTS.items():
-            assert group_name in home_states, f"Missing 'home' state for '{group_name}'"
+            assert (
+                group_name in home_states
+            ), f"Missing 'home' state for '{group_name}'"
             gs = home_states[group_name]
             joint_vals = {j.name: j.value[0] for j in gs.joints}
             assert set(joint_vals.keys()) == set(expected_joints), (
@@ -293,7 +292,7 @@ class TestMoveItConfigs:
 
     @pytest.fixture(autouse=True)
     def load_urdf(self):
-        _, _, self.joints, _, _ = _parse_urdf()
+        _, _, self.joints, _ = _parse_urdf()
         self.revolute_joints = {
             name: info
             for name, info in self.joints.items()
@@ -305,7 +304,10 @@ class TestMoveItConfigs:
         for group in ("left_arm", "right_arm", "waist"):
             assert group in kin, f"Missing '{group}' in kinematics.yaml"
             cfg = kin[group]
-            assert cfg["kinematics_solver"] == "kdl_kinematics_plugin/KDLKinematicsPlugin"
+            assert (
+                cfg["kinematics_solver"]
+                == "kdl_kinematics_plugin/KDLKinematicsPlugin"
+            )
             assert cfg["kinematics_solver_search_resolution"] > 0
             assert cfg["kinematics_solver_timeout"] > 0
 

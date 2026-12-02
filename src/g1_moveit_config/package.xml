@@ -8,6 +8,7 @@
   <license>Apache-2.0</license>
 
   <exec_depend>g1_description</exec_depend>
+  <exec_depend>g1_scene_capture</exec_depend>
   <exec_depend>joint_state_broadcaster</exec_depend>
   <exec_depend>joint_trajectory_controller</exec_depend>
   <exec_depend>launch</exec_depend>

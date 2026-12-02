@@ -6,7 +6,11 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import (
+    EqualsSubstitution,
+    LaunchConfiguration,
+    NotEqualsSubstitution,
+)
 from launch_ros.actions import Node
 from moveit_configs_utils import MoveItConfigsBuilder
 
@@ -71,7 +75,7 @@ def generate_launch_description():
         executable="static_transform_publisher",
         name="world_to_pelvis_tf",
         output="log",
-        condition=IfCondition(PythonExpression(["'", scene, "' == ''"])),
+        condition=IfCondition(EqualsSubstitution(scene, "")),
         arguments=[
             "--x",
             "0.0",
@@ -99,7 +103,7 @@ def generate_launch_description():
         executable="planning_scene_loader",
         name="planning_scene_loader",
         output="screen",
-        condition=IfCondition(PythonExpression(["'", scene, "' != ''"])),
+        condition=IfCondition(NotEqualsSubstitution(scene, "")),
         parameters=[
             {
                 "scene": scene,
@@ -145,7 +149,7 @@ def generate_launch_description():
             moveit_config.to_dict(),
             {
                 "publish_robot_description_semantic": True,
-                "allow_trajectory_execution": True,
+                "allow_trajectory_execution": use_fake_controllers,
                 "publish_planning_scene": True,
                 "publish_geometry_updates": True,
                 "publish_state_updates": True,

@@ -8,6 +8,7 @@ import yaml
 
 try:
     from ament_index_python.packages import get_package_share_directory
+    from launch import LaunchContext
     from launch.actions import DeclareLaunchArgument
     from launch_ros.actions import Node as LaunchNode
     from moveit_configs_utils import MoveItConfigsBuilder
@@ -120,16 +121,23 @@ class TestMoveItLaunchAndRviz:
             exe = _node_attr(n, "executable")
             by_pkg_exec.setdefault((pkg, exe), []).append(n)
 
-        assert len(by_pkg_exec.get(("robot_state_publisher", "robot_state_publisher"), [])) == 1
+        assert (
+            len(by_pkg_exec.get(("robot_state_publisher", "robot_state_publisher"), []))
+            == 1
+        )
         assert len(by_pkg_exec.get(("moveit_ros_move_group", "move_group"), [])) == 1
 
         rviz_nodes = by_pkg_exec.get(("rviz2", "rviz2"), [])
         assert len(rviz_nodes) == 1
         assert rviz_nodes[0].condition is not None
-        rviz_args = [_unwrap_text(a) for a in (_node_attr(rviz_nodes[0], "arguments") or [])]
+        rviz_args = [
+            _unwrap_text(a) for a in (_node_attr(rviz_nodes[0], "arguments") or [])
+        ]
         assert "-d" in rviz_args
 
-        ros2_ctrl_nodes = by_pkg_exec.get(("controller_manager", "ros2_control_node"), [])
+        ros2_ctrl_nodes = by_pkg_exec.get(
+            ("controller_manager", "ros2_control_node"), []
+        )
         assert len(ros2_ctrl_nodes) == 1
         assert ros2_ctrl_nodes[0].condition is not None
 
@@ -153,7 +161,9 @@ class TestMoveItLaunchAndRviz:
         tf_nodes = by_pkg_exec.get(("tf2_ros", "static_transform_publisher"), [])
         assert len(tf_nodes) == 1
         assert tf_nodes[0].condition is not None
-        tf_args = [_unwrap_text(a) for a in (_node_attr(tf_nodes[0], "arguments") or [])]
+        tf_args = [
+            _unwrap_text(a) for a in (_node_attr(tf_nodes[0], "arguments") or [])
+        ]
         assert "0.793" in tf_args
         assert "world" in tf_args
         assert "pelvis" in tf_args
@@ -169,3 +179,45 @@ class TestMoveItLaunchAndRviz:
             for k in entry.keys()
         }
         assert {"scene", "scenes_root"} <= param_keys
+
+    def test_launch_conditions_evaluate_cleanly(self):
+        ld = _load_launch_module().generate_launch_description()
+        nodes = [e for e in ld.entities if isinstance(e, LaunchNode)]
+        tf_node = next(
+            n for n in nodes if _node_attr(n, "package") == "tf2_ros"
+        )
+        loader_node = next(
+            n for n in nodes if _node_attr(n, "package") == "g1_scene_capture"
+        )
+        rviz_node = next(n for n in nodes if _node_attr(n, "package") == "rviz2")
+        ctrl_node = next(
+            n
+            for n in nodes
+            if _node_attr(n, "executable") == "ros2_control_node"
+        )
+
+        ctx_default = LaunchContext()
+        ctx_default.launch_configurations.update(
+            {
+                "scene": "",
+                "use_rviz": "true",
+                "use_fake_controllers": "true",
+            }
+        )
+        assert tf_node.condition.evaluate(ctx_default) is True
+        assert loader_node.condition.evaluate(ctx_default) is False
+        assert rviz_node.condition.evaluate(ctx_default) is True
+        assert ctrl_node.condition.evaluate(ctx_default) is True
+
+        ctx_scene = LaunchContext()
+        ctx_scene.launch_configurations.update(
+            {
+                "scene": "conveyor_cell",
+                "use_rviz": "false",
+                "use_fake_controllers": "false",
+            }
+        )
+        assert tf_node.condition.evaluate(ctx_scene) is False
+        assert loader_node.condition.evaluate(ctx_scene) is True
+        assert rviz_node.condition.evaluate(ctx_scene) is False
+        assert ctrl_node.condition.evaluate(ctx_scene) is False
