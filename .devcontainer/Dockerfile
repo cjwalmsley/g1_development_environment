@@ -169,6 +169,7 @@ RUN echo "source /opt/g1_ws/install/setup.bash" >> ~/.bashrc
 RUN echo '[ -f /workspace/install/setup.bash ] && source /workspace/install/setup.bash' >> ~/.bashrc
 
 COPY .devcontainer/entrypoint.sh /usr/local/bin/g1-entrypoint.sh
-RUN chmod +x /usr/local/bin/g1-entrypoint.sh
+COPY scripts/g1_dds_env.sh /usr/local/bin/g1-dds-env.sh
+RUN chmod +x /usr/local/bin/g1-entrypoint.sh /usr/local/bin/g1-dds-env.sh
 
 WORKDIR /workspace

@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="g1_29dof_with_hand_rev_1_0">
+  <xacro:arg name="initial_positions_file" default="$(find g1_moveit_config)/config/initial_positions.yaml"/>
+
+  <!-- Import Unitree G1 29-DOF + Dex3-1 hand URDF -->
+  <xacro:include filename="$(find g1_description)/g1_29dof_with_hand_rev_1_0.urdf"/>
+
+  <!-- Import ros2_control mock hardware interface -->
+  <xacro:include filename="$(find g1_moveit_config)/config/g1.ros2_control.xacro"/>
+  <xacro:g1_ros2_control name="FakeSystem" initial_positions_file="$(arg initial_positions_file)"/>
+</robot>

@@ -1,0 +1,6 @@
+moveit_setup_assistant_config:
+  urdf:
+    package: g1_description
+    relative_path: g1_29dof_with_hand_rev_1_0.urdf
+  srdf:
+    relative_path: config/g1.srdf

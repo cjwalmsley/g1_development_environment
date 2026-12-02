@@ -1,0 +1,79 @@
+planning_plugin: ompl_interface/OMPLPlanner
+start_state_max_bounds_error: 0.1
+jiggle_fraction: 0.05
+request_adapters: >-
+  default_planner_request_adapters/AddTimeOptimalParameterization
+  default_planner_request_adapters/ResolveConstraintFrames
+  default_planner_request_adapters/FixWorkspaceBounds
+  default_planner_request_adapters/FixStartStateBounds
+  default_planner_request_adapters/FixStartStateCollision
+  default_planner_request_adapters/FixStartStatePathConstraints
+
+planner_configs:
+  RRTConnect:
+    type: geometric::RRTConnect
+    range: 0.0
+  RRTstar:
+    type: geometric::RRTstar
+    range: 0.0
+    goal_bias: 0.05
+    delay_collision_checking: 1
+  BKPIECE:
+    type: geometric::BKPIECE
+    range: 0.0
+    border_fraction: 0.9
+    failed_expansion_score_factor: 0.5
+    min_valid_path_fraction: 0.5
+  PRMstar:
+    type: geometric::PRMstar
+
+waist:
+  default_planner_config: RRTConnect
+  planner_configs:
+    - RRTConnect
+    - RRTstar
+    - BKPIECE
+    - PRMstar
+  projection_evaluator: joints(waist_yaw_joint,waist_pitch_joint)
+
+left_arm:
+  default_planner_config: RRTConnect
+  planner_configs:
+    - RRTConnect
+    - RRTstar
+    - BKPIECE
+    - PRMstar
+  projection_evaluator: joints(left_shoulder_pitch_joint,left_shoulder_roll_joint)
+  longest_valid_segment_fraction: 0.005
+
+right_arm:
+  default_planner_config: RRTConnect
+  planner_configs:
+    - RRTConnect
+    - RRTstar
+    - BKPIECE
+    - PRMstar
+  projection_evaluator: joints(right_shoulder_pitch_joint,right_shoulder_roll_joint)
+  longest_valid_segment_fraction: 0.005
+
+left_hand:
+  default_planner_config: RRTConnect
+  planner_configs:
+    - RRTConnect
+    - RRTstar
+
+right_hand:
+  default_planner_config: RRTConnect
+  planner_configs:
+    - RRTConnect
+    - RRTstar
+
+upper_body:
+  default_planner_config: RRTConnect
+  planner_configs:
+    - RRTConnect
+    - RRTstar
+    - BKPIECE
+    - PRMstar
+  projection_evaluator: joints(waist_yaw_joint,left_shoulder_pitch_joint,right_shoulder_pitch_joint)
+  longest_valid_segment_fraction: 0.005
