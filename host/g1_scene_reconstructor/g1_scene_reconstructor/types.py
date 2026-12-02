@@ -160,6 +160,17 @@ class FusionConfig:
 
 
 @dataclass
+class IcpResult:
+    """Bounded point-to-plane ICP registration result."""
+
+    transform: np.ndarray
+    fitness: float
+    inlier_rmse: float
+    clamped: bool
+    applied: bool
+
+
+@dataclass
 class FusedCloud:
     """Outputs and diagnostics from multi-sensor fusion in pelvis frame."""
 
@@ -257,7 +268,6 @@ class ConveyorBeltBox:
         """Serialize belt pose, dimensions, and editable motion parameters."""
         return {
             "T_world_belt": [[float(c) for c in row] for row in self.T_world_belt],
-            "center_world": [float(v) for v in self.T_world_belt[:3, 3]],
             "size_xyz": [float(v) for v in self.size_xyz],
             "top_z_world": float(self.top_z_world),
             "belt_travel_axis": [float(v) for v in self.belt_travel_axis],
@@ -269,14 +279,16 @@ class ConveyorBeltBox:
     def from_dict(cls, data: Mapping[str, Any]) -> "ConveyorBeltBox":
         """Construct ConveyorBeltBox from a parsed YAML dictionary."""
         raw_t = np.asarray(data["T_world_belt"], dtype=np.float64).copy()
-        if "center_world" in data and isinstance(data["center_world"], list):
-            center = np.asarray(data["center_world"], dtype=np.float64)
-            if center.shape == (3,):
-                raw_t[:3, 3] = center
+        if raw_t.shape != (4, 4):
+            raise ValueError(
+                f"conveyor_belt.T_world_belt must be 4x4, got {raw_t.shape}"
+            )
         raw_size = data["size_xyz"]
-        assert isinstance(raw_size, list) and len(raw_size) == 3
+        if not isinstance(raw_size, list) or len(raw_size) != 3:
+            raise ValueError("conveyor_belt.size_xyz must be a 3-element list")
         raw_axis = data["belt_travel_axis"]
-        assert isinstance(raw_axis, list) and len(raw_axis) == 3
+        if not isinstance(raw_axis, list) or len(raw_axis) != 3:
+            raise ValueError("conveyor_belt.belt_travel_axis must be a 3-element list")
         return cls(
             T_world_belt=raw_t,
             size_xyz=(float(raw_size[0]), float(raw_size[1]), float(raw_size[2])),
@@ -331,9 +343,12 @@ class SceneMeta:
         belt_raw = data["conveyor_belt"]
         joints_raw = data.get("standing_joints", {})
         intr_raw = data.get("camera_intrinsics")
-        assert isinstance(roi_raw, dict)
-        assert isinstance(belt_raw, dict)
-        assert isinstance(joints_raw, dict)
+        if not isinstance(roi_raw, dict):
+            raise ValueError("workspace_roi must be a mapping")
+        if not isinstance(belt_raw, dict):
+            raise ValueError("conveyor_belt must be a mapping")
+        if not isinstance(joints_raw, dict):
+            raise ValueError("standing_joints must be a mapping")
         return cls(
             schema_version=int(data["schema_version"]),
             scene_name=str(data["scene_name"]),

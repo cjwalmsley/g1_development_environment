@@ -8,6 +8,7 @@ import numpy as np
 from g1_scene_reconstructor.conveyor_fit import fit_conveyor_belt
 from g1_scene_reconstructor.floor_grounding import fit_floor_and_ground_pelvis
 from g1_scene_reconstructor.fusion import fuse_sensors
+from g1_scene_reconstructor.geometry import transform_points
 from g1_scene_reconstructor.io import (
     load_raw_capture,
     save_point_cloud_ply,
@@ -56,10 +57,9 @@ def reconstruct_scene(
     )
 
     t_wp = floor_model.T_world_pelvis
-    fused_pts_world = (
-        np.asarray(fused.fused_points_pelvis, dtype=np.float64) @ t_wp[:3, :3].T
-        + t_wp[:3, 3]
-    ).astype(np.float32)
+    fused_pts_world = transform_points(
+        fused.fused_points_pelvis, t_wp, dtype=np.float32
+    )
 
     belt_box = fit_conveyor_belt(
         fused_pts_world, roi=cfg.workspace_roi, config=cfg.conveyor

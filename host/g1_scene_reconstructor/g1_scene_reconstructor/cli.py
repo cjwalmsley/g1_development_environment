@@ -16,6 +16,8 @@ from g1_scene_reconstructor.types import (
 
 
 def _build_reconstruct_parser() -> argparse.ArgumentParser:
+    default_belt = ConveyorFitConfig()
+    default_sf = SelfFilterConfig()
     parser = argparse.ArgumentParser(
         description=(
             "Reconstruct a ROS-free raw_capture bundle into a grounded world cloud, "
@@ -53,20 +55,29 @@ def _build_reconstruct_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--belt-thickness",
         type=float,
-        default=0.05,
-        help="Fitted conveyor belt box thickness in meters (default: 0.05)",
+        default=default_belt.belt_thickness_m,
+        help=(
+            "Fitted conveyor belt box thickness in meters "
+            f"(default: {default_belt.belt_thickness_m})"
+        ),
     )
     parser.add_argument(
         "--belt-speed",
         type=float,
-        default=0.10,
-        help="Default belt speed in m/s written to scene_meta.yaml (default: 0.10)",
+        default=default_belt.default_belt_speed_mps,
+        help=(
+            "Default belt speed in m/s written to scene_meta.yaml "
+            f"(default: {default_belt.default_belt_speed_mps})"
+        ),
     )
     parser.add_argument(
         "--self-filter-padding",
         type=float,
-        default=0.03,
-        help="Conservative padding around G1 links in meters (default: 0.03)",
+        default=default_sf.padding_m,
+        help=(
+            "Conservative padding around G1 links in meters "
+            f"(default: {default_sf.padding_m})"
+        ),
     )
     parser.add_argument(
         "--no-icp",

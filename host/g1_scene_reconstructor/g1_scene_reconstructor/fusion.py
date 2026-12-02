@@ -8,6 +8,7 @@ import open3d as o3d
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
+from g1_scene_reconstructor.geometry import transform_points
 from g1_scene_reconstructor.self_filter import (
     compute_self_exclusion_mask,
     filter_g1_self_returns,
@@ -16,19 +17,11 @@ from g1_scene_reconstructor.types import (
     CameraIntrinsics,
     FusedCloud,
     FusionConfig,
+    IcpResult,
     RawCapture,
     RgbdFrame,
     SelfFilterConfig,
 )
-
-
-def _transform_points_f32(points: np.ndarray, matrix_4x4: np.ndarray) -> np.ndarray:
-    if len(points) == 0:
-        return np.empty((0, 3), dtype=np.float32)
-    pts64 = np.asarray(points, dtype=np.float64)
-    return np.asarray(
-        (pts64 @ matrix_4x4[:3, :3].T + matrix_4x4[:3, 3]), dtype=np.float32
-    )
 
 
 def _voxel_and_sor(
@@ -87,7 +80,7 @@ def backproject_rgbd_frame(
     x = (u_idx.astype(np.float64) - intrinsics.cx) * z / intrinsics.fx
     y = (v_idx.astype(np.float64) - intrinsics.cy) * z / intrinsics.fy
     pts_cam = np.column_stack((x, y, z))
-    pts_pelvis = _transform_points_f32(pts_cam, frame.T_pelvis_camera)
+    pts_pelvis = transform_points(pts_cam, frame.T_pelvis_camera, dtype=np.float32)
     cols = rgb[v_idx, u_idx].astype(np.float64) / 255.0
     return pts_pelvis, cols
 
@@ -96,10 +89,10 @@ def run_bounded_point_to_plane_icp(
     source_pcd: o3d.geometry.PointCloud,
     target_pcd: o3d.geometry.PointCloud,
     config: FusionConfig,
-) -> Tuple[np.ndarray, float, float, bool, bool]:
+) -> IcpResult:
     """Run point-to-plane ICP (D435i -> Mid-360) clamped to safe bounds."""
     if len(source_pcd.points) < 20 or len(target_pcd.points) < 20:
-        return np.eye(4, dtype=np.float64), 0.0, 0.0, False, False
+        return IcpResult(np.eye(4, dtype=np.float64), 0.0, 0.0, False, False)
 
     target = o3d.geometry.PointCloud(target_pcd)
     normal_radius = max(0.05, float(config.voxel_size_m) * 4.0)
@@ -119,7 +112,7 @@ def run_bounded_point_to_plane_icp(
     fitness = float(reg.fitness)
     rmse = float(reg.inlier_rmse)
     if fitness < float(config.icp_min_fitness):
-        return np.eye(4, dtype=np.float64), fitness, rmse, False, False
+        return IcpResult(np.eye(4, dtype=np.float64), fitness, rmse, False, False)
 
     raw_tf = np.asarray(reg.transformation, dtype=np.float64)
     trans = raw_tf[:3, 3].copy()
@@ -143,7 +136,7 @@ def run_bounded_point_to_plane_icp(
     bounded_tf = np.eye(4, dtype=np.float64)
     bounded_tf[:3, :3] = rot_mat
     bounded_tf[:3, 3] = trans
-    return bounded_tf, fitness, rmse, clamped, True
+    return IcpResult(bounded_tf, fitness, rmse, clamped, True)
 
 
 def transfer_rgb_to_lidar(
@@ -226,21 +219,17 @@ def fuse_sensors(
         rgbd_clean_cols = np.empty((0, 3), dtype=np.float64)
 
     # 3. Optional bounded point-to-plane ICP (D435i -> Mid-360).
-    icp_tf = np.eye(4, dtype=np.float64)
-    icp_fitness = 0.0
-    icp_rmse = 0.0
-    icp_clamped = False
-    icp_applied = False
+    icp_res = IcpResult(np.eye(4, dtype=np.float64), 0.0, 0.0, False, False)
     if cfg.enable_icp and len(rgbd_clean) >= 20 and len(lidar_clean) >= 20:
         src_pcd = o3d.geometry.PointCloud()
         src_pcd.points = o3d.utility.Vector3dVector(rgbd_clean.astype(np.float64))
         tgt_pcd = o3d.geometry.PointCloud()
         tgt_pcd.points = o3d.utility.Vector3dVector(lidar_clean.astype(np.float64))
-        icp_tf, icp_fitness, icp_rmse, icp_clamped, icp_applied = (
-            run_bounded_point_to_plane_icp(src_pcd, tgt_pcd, cfg)
-        )
-        if icp_applied:
-            rgbd_clean = _transform_points_f32(rgbd_clean, icp_tf)
+        icp_res = run_bounded_point_to_plane_icp(src_pcd, tgt_pcd, cfg)
+        if icp_res.applied:
+            rgbd_clean = transform_points(
+                rgbd_clean, icp_res.transform, dtype=np.float32
+            )
 
     # 4. Transfer D435i RGB onto nearby LiDAR points and merge.
     lidar_colors = transfer_rgb_to_lidar(
@@ -268,11 +257,11 @@ def fuse_sensors(
         rgbd_colors=rgbd_clean_cols,
         fused_points_pelvis=fused_pts,
         fused_colors=fused_cols,
-        icp_applied=icp_applied,
-        icp_fitness=icp_fitness,
-        icp_inlier_rmse=icp_rmse,
-        icp_transform=icp_tf,
-        icp_clamped=icp_clamped,
+        icp_applied=icp_res.applied,
+        icp_fitness=icp_res.fitness,
+        icp_inlier_rmse=icp_res.inlier_rmse,
+        icp_transform=icp_res.transform,
+        icp_clamped=icp_res.clamped,
         removed_lidar_self_count=removed_lidar_self,
         removed_rgbd_self_count=removed_rgbd_self,
     )

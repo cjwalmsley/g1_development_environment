@@ -7,13 +7,8 @@ import numpy as np
 import open3d as o3d
 from scipy.spatial import ConvexHull
 
+from g1_scene_reconstructor.geometry import refine_plane_svd, seed_open3d
 from g1_scene_reconstructor.types import ConveyorBeltBox, ConveyorFitConfig, RoiBounds
-
-
-def _seed_open3d(seed: int) -> None:
-    random_mod = getattr(o3d.utility, "random", None)
-    if random_mod is not None and hasattr(random_mod, "seed"):
-        random_mod.seed(int(seed))
 
 
 def _crop_to_roi(points_world: np.ndarray, roi: RoiBounds) -> np.ndarray:
@@ -102,11 +97,12 @@ def fit_conveyor_belt(
             f"Insufficient points inside workspace ROI ({len(roi_pts)} points)"
         )
 
-    _seed_open3d(cfg.seed)
+    seed_open3d(cfg.seed)
     min_nz = math.cos(math.radians(float(cfg.max_tilt_deg)))
 
     remaining = roi_pts
     belt_plane_pts: Optional[np.ndarray] = None
+    up_z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
     for _ in range(int(cfg.max_plane_attempts)):
         if len(remaining) < cfg.ransac_n:
@@ -128,14 +124,8 @@ def fit_conveyor_belt(
         if abs(float(normal[2])) >= min_nz:
             # Refine horizontal plane via SVD on inliers and re-gate tight residuals
             # so adjacent raised side-rails (>=10 mm above belt) are excluded.
-            raw_inliers = remaining[inlier_idx]
-            centroid = np.mean(raw_inliers, axis=0)
-            _, _, vt = np.linalg.svd(raw_inliers - centroid, full_matrices=False)
-            refined_normal = np.asarray(vt[-1], dtype=np.float64)
-            refined_normal /= float(np.linalg.norm(refined_normal))
-            if refined_normal[2] < 0.0:
-                refined_normal = -refined_normal
-            dists = np.abs((remaining - centroid) @ refined_normal)
+            refined_normal, d_plane = refine_plane_svd(remaining[inlier_idx], up_z)
+            dists = np.abs(remaining @ refined_normal + d_plane)
             tight_mask = dists <= float(cfg.ransac_distance_threshold_m)
             belt_plane_pts = remaining[tight_mask]
             break

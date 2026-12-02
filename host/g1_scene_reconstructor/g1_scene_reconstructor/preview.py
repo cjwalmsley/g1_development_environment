@@ -13,7 +13,7 @@ from g1_scene_reconstructor.types import SceneMeta
 
 SKELETON_EDGES: Tuple[Tuple[str, str], ...] = (
     ("pelvis", "torso_link"),
-    ("torso_link", "head_link"),
+    ("torso_link", "mid360_link"),
     ("torso_link", "left_shoulder_pitch_link"),
     ("left_shoulder_pitch_link", "left_shoulder_roll_link"),
     ("left_shoulder_roll_link", "left_elbow_link"),

@@ -6,14 +6,9 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import open3d as o3d
 
+from g1_scene_reconstructor.geometry import refine_plane_svd, seed_open3d
 from g1_scene_reconstructor.kinematics import compute_ankle_sole_points_pelvis
 from g1_scene_reconstructor.types import FloorConfig, FloorModel, RawCapture
-
-
-def _seed_open3d(seed: int) -> None:
-    random_mod = getattr(o3d.utility, "random", None)
-    if random_mod is not None and hasattr(random_mod, "seed"):
-        random_mod.seed(int(seed))
 
 
 def _resolve_up_prior(
@@ -58,21 +53,6 @@ def _select_low_z_candidates(
     p05 = float(np.percentile(proj, 5.0))
     mask = (proj >= p05 - 0.05) & (proj <= p05 + float(low_z_margin_m))
     return np.asarray(pts[mask], dtype=np.float64)
-
-
-def _refine_plane_svd(
-    inlier_pts: np.ndarray, up_prior: np.ndarray
-) -> Tuple[np.ndarray, float]:
-    """Refine plane normal and offset d (n.p + d = 0) via SVD on inliers."""
-    centroid = np.mean(inlier_pts, axis=0)
-    centered = inlier_pts - centroid
-    _, _, vt = np.linalg.svd(centered, full_matrices=False)
-    normal = np.asarray(vt[-1], dtype=np.float64)
-    normal = normal / float(np.linalg.norm(normal))
-    if float(np.dot(normal, up_prior)) < 0.0:
-        normal = -normal
-    d = -float(np.dot(normal, centroid))
-    return normal, d
 
 
 def _build_world_pelvis_transform(
@@ -130,7 +110,7 @@ def fit_floor_and_ground_pelvis(
             f"Insufficient low-Z floor candidates ({len(candidates)} < {cfg.ransac_n})"
         )
 
-    _seed_open3d(cfg.seed)
+    seed_open3d(cfg.seed)
     low_pcd = o3d.geometry.PointCloud()
     low_pcd.points = o3d.utility.Vector3dVector(candidates)
     _, inliers = low_pcd.segment_plane(
@@ -142,7 +122,7 @@ def fit_floor_and_ground_pelvis(
         raise ValueError("Floor RANSAC failed to find a valid plane")
 
     inlier_pts = candidates[np.asarray(inliers, dtype=np.int64)]
-    normal, d = _refine_plane_svd(inlier_pts, up_prior)
+    normal, d = refine_plane_svd(inlier_pts, up_prior)
 
     imu_angle_deg: Optional[float] = None
     if up_imu is not None:

@@ -158,10 +158,11 @@ def test_sensor_fusion_bounded_icp_aligns_and_clamps_drift(tmp_path: Path):
         icp_max_translation_m=0.03,
         icp_max_rotation_deg=2.0,
     )
-    tf_res, _, _, clamped, _ = run_bounded_point_to_plane_icp(src, tgt, cfg)
-    trans_norm = float(np.linalg.norm(tf_res[:3, 3]))
+    icp_res = run_bounded_point_to_plane_icp(src, tgt, cfg)
+    trans_norm = float(np.linalg.norm(icp_res.transform[:3, 3]))
     assert trans_norm <= 0.03 + 1e-6
-    assert clamped is True
+    assert icp_res.clamped is True
+    assert icp_res.applied is True
 
 
 def test_floor_grounding_recovers_T_world_pelvis_on_tilted_stance(tmp_path: Path):
@@ -349,12 +350,14 @@ def test_reconstruct_scene_end_to_end_and_scene_meta_roundtrip(tmp_path: Path):
     assert loaded.camera_intrinsics.width == 848
     assert loaded.camera_intrinsics.height == 480
 
-    # Editing belt_travel_axis, belt_speed_mps, and center_world in YAML takes effect.
+    # Editing belt_travel_axis, belt_speed_mps, and T_world_belt takes effect.
     with open(res.scene_meta_path, "r", encoding="utf-8") as handle:
         raw_yaml = yaml.safe_load(handle)
     raw_yaml["conveyor_belt"]["belt_travel_axis"] = [0.0, -1.0, 0.0]
     raw_yaml["conveyor_belt"]["belt_speed_mps"] = 0.25
-    raw_yaml["conveyor_belt"]["center_world"] = [0.70, 0.02, 0.80]
+    raw_yaml["conveyor_belt"]["T_world_belt"][0][3] = 0.70
+    raw_yaml["conveyor_belt"]["T_world_belt"][1][3] = 0.02
+    raw_yaml["conveyor_belt"]["T_world_belt"][2][3] = 0.80
     with open(res.scene_meta_path, "w", encoding="utf-8") as handle:
         yaml.safe_dump(raw_yaml, handle, sort_keys=False)
 
