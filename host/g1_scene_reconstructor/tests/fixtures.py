@@ -3,12 +3,14 @@
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 import yaml
+
+from g1_scene_reconstructor.kinematics import BUILTIN_G1_JOINTS, UrdfJointSpec
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_URDF_PATH = (
@@ -52,65 +54,78 @@ def _transform_points(pts: np.ndarray, mat: np.ndarray) -> np.ndarray:
     return (pts @ mat[:3, :3].T + mat[:3, 3]).astype(np.float32)
 
 
-def _urdf_fk(
-    urdf_path: Path, joint_positions: Dict[str, float]
-) -> Dict[str, np.ndarray]:
-    """Compute link transforms in pelvis frame directly from URDF XML."""
+def _parse_urdf_specs(urdf_path: Path) -> List[UrdfJointSpec]:
     root = ET.parse(urdf_path).getroot()
-    joints_by_parent: Dict[str, list] = {}
+    specs: List[UrdfJointSpec] = []
     for joint_el in root.findall("joint"):
         parent_el = joint_el.find("parent")
         child_el = joint_el.find("child")
         if parent_el is None or child_el is None:
             continue
-        parent = parent_el.attrib["link"]
-        joints_by_parent.setdefault(parent, []).append(joint_el)
+        origin_el = joint_el.find("origin")
+        axis_el = joint_el.find("axis")
+        xyz = (0.0, 0.0, 0.0)
+        rpy = (0.0, 0.0, 0.0)
+        if origin_el is not None:
+            if "xyz" in origin_el.attrib:
+                vals = [float(v) for v in origin_el.attrib["xyz"].split()]
+                xyz = (vals[0], vals[1], vals[2])
+            if "rpy" in origin_el.attrib:
+                vals = [float(v) for v in origin_el.attrib["rpy"].split()]
+                rpy = (vals[0], vals[1], vals[2])
+        axis = (0.0, 0.0, 1.0)
+        if axis_el is not None and "xyz" in axis_el.attrib:
+            vals = [float(v) for v in axis_el.attrib["xyz"].split()]
+            axis = (vals[0], vals[1], vals[2])
+        specs.append(
+            UrdfJointSpec(
+                name=joint_el.attrib["name"],
+                parent=parent_el.attrib["link"],
+                child=child_el.attrib["link"],
+                joint_type=joint_el.attrib.get("type", "fixed"),
+                xyz=xyz,
+                rpy=rpy,
+                axis=axis,
+            )
+        )
+    return specs
+
+
+def _urdf_fk(
+    urdf_path: Optional[Path], joint_positions: Dict[str, float]
+) -> Dict[str, np.ndarray]:
+    """Compute link transforms in pelvis frame from URDF XML or built-in table."""
+    if urdf_path is not None and urdf_path.is_file():
+        specs = _parse_urdf_specs(urdf_path)
+    else:
+        specs = list(BUILTIN_G1_JOINTS)
+
+    specs_by_parent: Dict[str, List[UrdfJointSpec]] = {}
+    for spec in specs:
+        specs_by_parent.setdefault(spec.parent, []).append(spec)
 
     transforms: Dict[str, np.ndarray] = {"pelvis": np.eye(4, dtype=np.float64)}
     stack = ["pelvis"]
     while stack:
         parent = stack.pop()
         parent_tf = transforms[parent]
-        for joint_el in joints_by_parent.get(parent, []):
-            child = joint_el.find("child").attrib["link"]  # type: ignore[union-attr]
-            origin_el = joint_el.find("origin")
-            xyz = np.zeros(3, dtype=np.float64)
-            rpy = np.zeros(3, dtype=np.float64)
-            if origin_el is not None:
-                if "xyz" in origin_el.attrib:
-                    xyz = np.array(
-                        [float(v) for v in origin_el.attrib["xyz"].split()],
-                        dtype=np.float64,
-                    )
-                if "rpy" in origin_el.attrib:
-                    rpy = np.array(
-                        [float(v) for v in origin_el.attrib["rpy"].split()],
-                        dtype=np.float64,
-                    )
-            r_origin = Rotation.from_euler("xyz", rpy).as_matrix()
-            t_origin = _make_tf(r_origin, xyz)
+        for spec in specs_by_parent.get(parent, []):
+            r_origin = Rotation.from_euler("xyz", spec.rpy).as_matrix()
+            t_origin = _make_tf(r_origin, np.asarray(spec.xyz, dtype=np.float64))
 
-            j_type = joint_el.attrib.get("type", "fixed")
-            j_name = joint_el.attrib["name"]
-            if j_type in ("revolute", "continuous"):
-                axis_el = joint_el.find("axis")
-                axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-                if axis_el is not None and "xyz" in axis_el.attrib:
-                    axis = np.array(
-                        [float(v) for v in axis_el.attrib["xyz"].split()],
-                        dtype=np.float64,
-                    )
-                norm = np.linalg.norm(axis)
+            if spec.joint_type in ("revolute", "continuous"):
+                axis = np.asarray(spec.axis, dtype=np.float64)
+                norm = float(np.linalg.norm(axis))
                 if norm > 0.0:
                     axis = axis / norm
-                angle = float(joint_positions.get(j_name, 0.0))
+                angle = float(joint_positions.get(spec.name, 0.0))
                 r_motion = Rotation.from_rotvec(axis * angle).as_matrix()
                 t_motion = _make_tf(r_motion, np.zeros(3, dtype=np.float64))
             else:
                 t_motion = np.eye(4, dtype=np.float64)
 
-            transforms[child] = parent_tf @ t_origin @ t_motion
-            stack.append(child)
+            transforms[spec.child] = parent_tf @ t_origin @ t_motion
+            stack.append(spec.child)
     return transforms
 
 
@@ -131,6 +146,7 @@ def create_synthetic_raw_capture(
     include_self_returns: bool = True,
     include_obstacles: bool = True,
     imu_gravity_override: Optional[Tuple[float, float, float]] = None,
+    urdf_path: Optional[Path] = None,
     seed: int = 123,
 ) -> Tuple[Path, SyntheticGroundTruth]:
     """Generate a synthetic raw_capture bundle matching extract_capture output."""
@@ -173,7 +189,8 @@ def create_synthetic_raw_capture(
         "right_wrist_yaw_joint": 0.0,
     }
 
-    link_tfs = _urdf_fk(DEFAULT_URDF_PATH, joint_positions)
+    effective_urdf = urdf_path if urdf_path is not None else DEFAULT_URDF_PATH
+    link_tfs = _urdf_fk(effective_urdf, joint_positions)
 
     # Orient pelvis with slight pitch/roll and place feet soles at Z_world = 0.
     r_wp = Rotation.from_euler(

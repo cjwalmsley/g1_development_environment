@@ -1,7 +1,7 @@
 """Gravity-aligned floor plane fitting and world->pelvis grounding."""
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional
 
 import numpy as np
 import open3d as o3d
@@ -11,10 +11,10 @@ from g1_scene_reconstructor.kinematics import compute_ankle_sole_points_pelvis
 from g1_scene_reconstructor.types import FloorConfig, FloorModel, RawCapture
 
 
-def _resolve_up_prior(
+def _resolve_imu_up(
     capture: RawCapture, require_imu_validation: bool
-) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """Return (up_prior_pelvis, up_imu_pelvis).
+) -> Optional[np.ndarray]:
+    """Return upward world +Z from IMU gravity in pelvis frame, or None.
 
     extract_capture stores gravity_direction_pelvis pointing downward (~[0, 0, -1]),
     so upward world +Z in pelvis frame is -gravity_direction_pelvis.
@@ -23,14 +23,23 @@ def _resolve_up_prior(
     if g_dir is not None:
         norm = float(np.linalg.norm(g_dir))
         if norm > 1e-9:
-            up_imu = np.asarray(-g_dir / norm, dtype=np.float64)
-            return up_imu, up_imu
+            return np.asarray(-g_dir / norm, dtype=np.float64)
 
     if require_imu_validation:
         raise ValueError(
             "IMU gravity_direction_pelvis is required for floor grounding validation"
         )
-    return np.array([0.0, 0.0, 1.0], dtype=np.float64), None
+    return None
+
+
+def _compute_geometric_up(soles: Dict[str, np.ndarray]) -> np.ndarray:
+    """Return geometric upward direction from soles toward pelvis origin."""
+    if soles:
+        mean_sole = np.mean(list(soles.values()), axis=0)
+        norm = float(np.linalg.norm(mean_sole))
+        if norm > 1e-6:
+            return np.asarray(-mean_sole / norm, dtype=np.float64)
+    return np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
 
 def _select_low_z_candidates(
@@ -92,7 +101,7 @@ def fit_floor_and_ground_pelvis(
     if len(lidar_points_pelvis) < cfg.ransac_n:
         raise ValueError("Insufficient LiDAR points to fit floor plane")
 
-    up_prior, up_imu = _resolve_up_prior(capture, cfg.require_imu_validation)
+    up_imu = _resolve_imu_up(capture, cfg.require_imu_validation)
 
     soles = compute_ankle_sole_points_pelvis(
         link_transforms, sole_offset_z=cfg.ankle_sole_offset_z_m
@@ -102,8 +111,14 @@ def fit_floor_and_ground_pelvis(
             capture.kinematic_transforms, sole_offset_z=cfg.ankle_sole_offset_z_m
         )
 
+    geom_up = _compute_geometric_up(soles)
+    if up_imu is not None and float(np.dot(up_imu, geom_up)) > 0.0:
+        candidate_up = up_imu
+    else:
+        candidate_up = geom_up
+
     candidates = _select_low_z_candidates(
-        lidar_points_pelvis, up_prior, soles, cfg.low_z_margin_m
+        lidar_points_pelvis, candidate_up, soles, cfg.low_z_margin_m
     )
     if len(candidates) < cfg.ransac_n:
         raise ValueError(
@@ -122,7 +137,11 @@ def fit_floor_and_ground_pelvis(
         raise ValueError("Floor RANSAC failed to find a valid plane")
 
     inlier_pts = candidates[np.asarray(inliers, dtype=np.int64)]
-    normal, d = refine_plane_svd(inlier_pts, up_prior)
+    normal, d = refine_plane_svd(inlier_pts, geom_up)
+    if d <= 0.0:
+        raise ValueError(
+            f"Fitted floor plane is not below pelvis origin (pelvis_height_m={d:.3f} m)"
+        )
 
     imu_angle_deg: Optional[float] = None
     if up_imu is not None:

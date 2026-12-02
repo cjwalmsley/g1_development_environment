@@ -144,6 +144,7 @@ def test_sensor_fusion_bounded_icp_aligns_and_clamps_drift(tmp_path: Path):
 
     # Verify explicit clamping when a large translation/rotation offset is applied.
     import open3d as o3d
+    from scipy.spatial.transform import Rotation
 
     src = o3d.geometry.PointCloud()
     pts_src = fused_no_icp.rgbd_points_pelvis.copy()
@@ -153,16 +154,137 @@ def test_sensor_fusion_bounded_icp_aligns_and_clamps_drift(tmp_path: Path):
     tgt.points = o3d.utility.Vector3dVector(
         fused_no_icp.lidar_points_pelvis.astype(np.float64)
     )
+    tgt.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.05, max_nn=30))
     cfg = FusionConfig(
         icp_max_correspondence_m=0.25,
         icp_max_translation_m=0.03,
         icp_max_rotation_deg=2.0,
     )
     icp_res = run_bounded_point_to_plane_icp(src, tgt, cfg)
-    trans_norm = float(np.linalg.norm(icp_res.transform[:3, 3]))
-    assert trans_norm <= 0.03 + 1e-6
+    centroid = np.mean(pts_src.astype(np.float64), axis=0)
+    centroid_trans = (
+        icp_res.transform[:3, :3] @ centroid + icp_res.transform[:3, 3] - centroid
+    )
+    rot_deg = float(
+        np.degrees(Rotation.from_matrix(icp_res.transform[:3, :3]).magnitude())
+    )
+    assert float(np.linalg.norm(centroid_trans)) <= 0.03 + 1e-6
+    assert rot_deg <= 2.0 + 1e-6
     assert icp_res.clamped is True
     assert icp_res.applied is True
+
+    post_eval = o3d.pipelines.registration.evaluate_registration(
+        src, tgt, cfg.icp_max_correspondence_m, icp_res.transform
+    )
+    assert abs(icp_res.fitness - float(post_eval.fitness)) < 1e-9
+    assert abs(icp_res.inlier_rmse - float(post_eval.inlier_rmse)) < 1e-9
+
+
+def test_bounded_icp_pure_rotation_about_centroid_is_not_falsely_clamped():
+    """Pure 3 deg rotation far from pelvis origin is not clamped on translation."""
+    import open3d as o3d
+    from scipy.spatial.transform import Rotation
+
+    from g1_scene_reconstructor.fusion import run_bounded_point_to_plane_icp
+    from g1_scene_reconstructor.types import FusionConfig
+
+    xx, yy = np.meshgrid(np.linspace(0.9, 1.5, 25), np.linspace(-0.3, 0.3, 25))
+    top = np.column_stack([xx.ravel(), yy.ravel(), np.full(xx.size, 0.8)])
+    wz, wy = np.meshgrid(np.linspace(0.6, 0.8, 12), np.linspace(-0.3, 0.3, 25))
+    front = np.column_stack([np.full(wz.size, 0.9), wy.ravel(), wz.ravel()])
+    sx, sz = np.meshgrid(np.linspace(0.9, 1.5, 25), np.linspace(0.6, 0.8, 12))
+    side = np.column_stack([sx.ravel(), np.full(sx.size, -0.3), sz.ravel()])
+    tgt_pts = np.vstack([top, front, side])
+
+    centroid = np.mean(tgt_pts, axis=0)
+    rot_3 = Rotation.from_euler("z", 3.0, degrees=True).as_matrix()
+    src_pts = (tgt_pts - centroid) @ rot_3.T + centroid
+
+    src = o3d.geometry.PointCloud()
+    src.points = o3d.utility.Vector3dVector(src_pts)
+    tgt = o3d.geometry.PointCloud()
+    tgt.points = o3d.utility.Vector3dVector(tgt_pts)
+
+    res = run_bounded_point_to_plane_icp(
+        src,
+        tgt,
+        FusionConfig(
+            icp_max_correspondence_m=0.08,
+            icp_max_translation_m=0.03,
+            icp_max_rotation_deg=5.0,
+        ),
+    )
+    assert res.applied is True
+    assert res.clamped is False
+    # Origin translation exceeds 0.03 m due to ~1.2 m lever arm, yet alignment holds.
+    assert float(np.linalg.norm(res.transform[:3, 3])) > 0.04
+    assert res.inlier_rmse < 1e-4
+
+
+def test_bounded_icp_rejects_low_fitness_or_worsened_clamped_transform():
+    """Post-clamp evaluation rejects transforms with low fitness or worse score."""
+    import open3d as o3d
+    from scipy.spatial.transform import Rotation
+
+    from g1_scene_reconstructor.fusion import run_bounded_point_to_plane_icp
+    from g1_scene_reconstructor.types import FusionConfig
+
+    # Case 1: Post-clamp fitness drops below icp_min_fitness.
+    xs = np.linspace(0.0, 0.4, 41)
+    ys = np.linspace(-0.15, 0.15, 16)
+    xxs, yys = np.meshgrid(xs, ys)
+    p_floor = np.column_stack([xxs.ravel(), yys.ravel(), np.zeros(xxs.size)])
+    z_end, y_end = np.meshgrid(np.linspace(0.0, 0.15, 16), ys)
+    p_end = np.column_stack([np.full(z_end.size, 0.4), y_end.ravel(), z_end.ravel()])
+    tgt_pts = np.vstack([p_floor, p_end])
+    src_pts = tgt_pts + np.array([0.22, 0.0, 0.0])
+
+    tgt = o3d.geometry.PointCloud()
+    tgt.points = o3d.utility.Vector3dVector(tgt_pts)
+    src = o3d.geometry.PointCloud()
+    src.points = o3d.utility.Vector3dVector(src_pts)
+
+    res_low_fit = run_bounded_point_to_plane_icp(
+        src,
+        tgt,
+        FusionConfig(
+            icp_max_correspondence_m=0.12,
+            icp_max_translation_m=0.005,
+            icp_max_rotation_deg=1.0,
+            icp_min_fitness=0.70,
+        ),
+    )
+    assert res_low_fit.clamped is True
+    assert res_low_fit.applied is False
+    assert res_low_fit.fitness < 0.70
+    assert np.allclose(res_low_fit.transform, np.eye(4))
+
+    # Case 2: Post-clamp alignment score worsens relative to identity.
+    wx, wy = np.meshgrid(np.linspace(-0.5, 0.5, 20), np.linspace(-0.5, 0.5, 20))
+    plane_z = np.column_stack([wx.ravel(), wy.ravel(), np.zeros(wx.size)])
+    wall_x = np.column_stack([np.full(wx.size, 0.5), wy.ravel(), wx.ravel() + 0.5])
+    tgt_w = np.vstack([plane_z, wall_x])
+    r_big = Rotation.from_euler("xyz", [6.0, 0.0, 0.0], degrees=True).as_matrix()
+    src_w = (tgt_w @ r_big.T) + np.array([0.08, 0.0, 0.0])
+
+    tw_pcd = o3d.geometry.PointCloud()
+    tw_pcd.points = o3d.utility.Vector3dVector(tgt_w)
+    sw_pcd = o3d.geometry.PointCloud()
+    sw_pcd.points = o3d.utility.Vector3dVector(src_w)
+
+    res_worsen = run_bounded_point_to_plane_icp(
+        sw_pcd,
+        tw_pcd,
+        FusionConfig(
+            icp_max_correspondence_m=0.20,
+            icp_max_translation_m=0.01,
+            icp_max_rotation_deg=0.1,
+            icp_min_fitness=0.50,
+        ),
+    )
+    assert res_worsen.clamped is True
+    assert res_worsen.applied is False
+    assert np.allclose(res_worsen.transform, np.eye(4))
 
 
 def test_floor_grounding_recovers_T_world_pelvis_on_tilted_stance(tmp_path: Path):
@@ -236,6 +358,43 @@ def test_floor_grounding_rejects_inconsistent_imu_gravity(tmp_path: Path):
         fit_floor_and_ground_pelvis(
             fused.lidar_points_pelvis, capture, link_tfs, FloorConfig()
         )
+
+
+def test_floor_grounding_rejects_inverted_imu_gravity(tmp_path: Path):
+    """Exact 180-deg inverted IMU gravity fails validation instead of flipping world."""
+    import pytest
+
+    from g1_scene_reconstructor.floor_grounding import fit_floor_and_ground_pelvis
+    from g1_scene_reconstructor.fusion import fuse_sensors
+    from g1_scene_reconstructor.io import load_raw_capture
+    from g1_scene_reconstructor.kinematics import compute_g1_link_transforms
+    from g1_scene_reconstructor.types import FloorConfig, FusionConfig, SelfFilterConfig
+
+    capture_dir, _ = create_synthetic_raw_capture(
+        tmp_path / "raw_capture_inverted_imu",
+        imu_gravity_override=(0.0, 0.0, 1.0),
+    )
+    capture = load_raw_capture(capture_dir)
+    link_tfs = compute_g1_link_transforms(capture.positions_by_name)
+    fused = fuse_sensors(
+        capture, link_tfs, SelfFilterConfig(), FusionConfig(enable_icp=False)
+    )
+
+    with pytest.raises(ValueError, match="IMU gravity"):
+        fit_floor_and_ground_pelvis(
+            fused.lidar_points_pelvis, capture, link_tfs, FloorConfig()
+        )
+
+    # Even without ankle soles and with overhead ceiling points, inverted IMU must fail.
+    capture.kinematic_transforms = {}
+    cx, cy = np.meshgrid(np.linspace(-0.8, 1.2, 15), np.linspace(-0.8, 0.8, 15))
+    ceiling_pts = np.column_stack(
+        [cx.ravel(), cy.ravel(), np.full(cx.size, 2.0)]
+    ).astype(np.float32)
+    lidar_with_ceiling = np.vstack([fused.lidar_points_pelvis, ceiling_pts])
+
+    with pytest.raises(ValueError, match="IMU gravity"):
+        fit_floor_and_ground_pelvis(lidar_with_ceiling, capture, {}, FloorConfig())
 
 
 def test_conveyor_belt_fitting_recovers_oriented_box(tmp_path: Path):
@@ -430,3 +589,55 @@ def test_reconstruct_scene_cli_and_preview_geometries(tmp_path: Path):
     assert len(geoms.as_list()) >= 7
 
     assert preview_scene_main(["--scene", str(scene_dir), "--headless"]) == 0
+
+
+def test_synthetic_fixture_and_pipeline_work_without_urdf_asset(
+    tmp_path: Path, monkeypatch
+):
+    """Fixture and pipeline fall back cleanly to BUILTIN_G1_JOINTS without URDF XML."""
+    import open3d as o3d
+
+    from g1_scene_reconstructor import kinematics
+    from g1_scene_reconstructor.pipeline import reconstruct_scene
+    from g1_scene_reconstructor.types import ReconstructionConfig
+    import tests.fixtures as fixtures
+
+    monkeypatch.setattr(fixtures, "DEFAULT_URDF_PATH", tmp_path / "nonexistent.urdf")
+    monkeypatch.setattr(kinematics, "_find_default_urdf", lambda: None)
+
+    capture_dir, gt = fixtures.create_synthetic_raw_capture(
+        tmp_path / "raw_no_urdf",
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        include_self_returns=True,
+        include_obstacles=True,
+    )
+    scene_dir = tmp_path / "scene_no_urdf"
+    res = reconstruct_scene(
+        capture_dir, scene_dir, ReconstructionConfig(), scene_name="no_urdf_cell"
+    )
+
+    assert abs(res.scene_meta.T_world_pelvis[2, 3] - gt.T_world_pelvis[2, 3]) < 0.010
+    assert abs(res.floor_model.pelvis_height_m - gt.T_world_pelvis[2, 3]) < 0.010
+    assert abs(res.scene_meta.conveyor_belt.top_z_world - gt.belt_top_z_world) < 0.010
+    assert (
+        np.linalg.norm(
+            res.scene_meta.conveyor_belt.T_world_belt[:2, 3] - gt.belt_center_world[:2]
+        )
+        < 0.020
+    )
+    assert res.fused_cloud.removed_lidar_self_count >= len(
+        gt.shoulder_self_return_points_pelvis
+    )
+
+    saved_pcd = o3d.io.read_point_cloud(res.fused_cloud_path)
+    saved_pts = np.asarray(saved_pcd.points, dtype=np.float64)
+    shoulder_world = (
+        gt.shoulder_self_return_points_pelvis @ gt.T_world_pelvis[:3, :3].T
+        + gt.T_world_pelvis[:3, 3]
+    )
+    dists, _ = cKDTree(saved_pts).query(shoulder_world)
+    assert np.all(dists > 0.01)

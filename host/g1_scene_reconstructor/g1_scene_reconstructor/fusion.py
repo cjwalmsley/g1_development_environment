@@ -85,12 +85,19 @@ def backproject_rgbd_frame(
     return pts_pelvis, cols
 
 
+def _alignment_score(
+    fitness: float, inlier_rmse: float, max_correspondence_m: float
+) -> float:
+    """Truncated correspondence MSE score (lower is better)."""
+    return fitness * (inlier_rmse**2) + (1.0 - fitness) * (max_correspondence_m**2)
+
+
 def run_bounded_point_to_plane_icp(
     source_pcd: o3d.geometry.PointCloud,
     target_pcd: o3d.geometry.PointCloud,
     config: FusionConfig,
 ) -> IcpResult:
-    """Run point-to-plane ICP (D435i -> Mid-360) clamped to safe bounds."""
+    """Run point-to-plane ICP (D435i -> Mid-360) clamped around source centroid."""
     if len(source_pcd.points) < 20 or len(target_pcd.points) < 20:
         return IcpResult(np.eye(4, dtype=np.float64), 0.0, 0.0, False, False)
 
@@ -101,42 +108,69 @@ def run_bounded_point_to_plane_icp(
             o3d.geometry.KDTreeSearchParamHybrid(radius=normal_radius, max_nn=30)
         )
 
+    max_corr = float(config.icp_max_correspondence_m)
     reg = o3d.pipelines.registration.registration_icp(
         source_pcd,
         target,
-        float(config.icp_max_correspondence_m),
+        max_corr,
         np.eye(4, dtype=np.float64),
         o3d.pipelines.registration.TransformationEstimationPointToPlane(),
     )
 
-    fitness = float(reg.fitness)
-    rmse = float(reg.inlier_rmse)
-    if fitness < float(config.icp_min_fitness):
-        return IcpResult(np.eye(4, dtype=np.float64), fitness, rmse, False, False)
+    raw_fitness = float(reg.fitness)
+    raw_rmse = float(reg.inlier_rmse)
+    if raw_fitness < float(config.icp_min_fitness):
+        return IcpResult(
+            np.eye(4, dtype=np.float64), raw_fitness, raw_rmse, False, False
+        )
 
+    src_pts = np.asarray(source_pcd.points, dtype=np.float64)
+    centroid = np.mean(src_pts, axis=0)
     raw_tf = np.asarray(reg.transformation, dtype=np.float64)
-    trans = raw_tf[:3, 3].copy()
     rot_mat = raw_tf[:3, :3].copy()
+    raw_trans = raw_tf[:3, 3].copy()
+    centroid_trans = rot_mat @ centroid + raw_trans - centroid
 
     clamped = False
-    trans_norm = float(np.linalg.norm(trans))
-    if trans_norm > float(config.icp_max_translation_m) and trans_norm > 1e-12:
-        trans = trans * (float(config.icp_max_translation_m) / trans_norm)
+    max_trans = max(0.0, float(config.icp_max_translation_m))
+    trans_norm = float(np.linalg.norm(centroid_trans))
+    if trans_norm > max_trans and trans_norm > 1e-12:
+        centroid_trans = centroid_trans * (max_trans / trans_norm)
         clamped = True
 
     rot = Rotation.from_matrix(rot_mat)
     rotvec = rot.as_rotvec()
     angle = float(np.linalg.norm(rotvec))
-    max_angle = math.radians(float(config.icp_max_rotation_deg))
+    max_angle = max(0.0, math.radians(float(config.icp_max_rotation_deg)))
     if angle > max_angle and angle > 1e-12:
         rotvec = rotvec * (max_angle / angle)
         rot_mat = Rotation.from_rotvec(rotvec).as_matrix()
         clamped = True
 
+    if not clamped:
+        return IcpResult(raw_tf, raw_fitness, raw_rmse, False, True)
+
     bounded_tf = np.eye(4, dtype=np.float64)
     bounded_tf[:3, :3] = rot_mat
-    bounded_tf[:3, 3] = trans
-    return IcpResult(bounded_tf, fitness, rmse, clamped, True)
+    bounded_tf[:3, 3] = centroid + centroid_trans - rot_mat @ centroid
+
+    baseline_eval = o3d.pipelines.registration.evaluate_registration(
+        source_pcd, target, max_corr, np.eye(4, dtype=np.float64)
+    )
+    post_eval = o3d.pipelines.registration.evaluate_registration(
+        source_pcd, target, max_corr, bounded_tf
+    )
+    post_fitness = float(post_eval.fitness)
+    post_rmse = float(post_eval.inlier_rmse)
+    base_score = _alignment_score(
+        float(baseline_eval.fitness), float(baseline_eval.inlier_rmse), max_corr
+    )
+    post_score = _alignment_score(post_fitness, post_rmse, max_corr)
+    if post_fitness < float(config.icp_min_fitness) or post_score > base_score:
+        return IcpResult(
+            np.eye(4, dtype=np.float64), post_fitness, post_rmse, True, False
+        )
+    return IcpResult(bounded_tf, post_fitness, post_rmse, True, True)
 
 
 def transfer_rgb_to_lidar(
