@@ -21,9 +21,11 @@ from g1_scene_capture.bundle_contract import (
     DEFAULT_DEPTH_OPTICAL_FRAME,
     DEFAULT_LIDAR_FRAME,
     KEY_KINEMATIC_FRAMES,
+    LIVOX_DRIVER_IMU_FRAME,
     RAW_CAPTURE_SCHEMA_VERSION,
     TARGET_ROOT_FRAME,
     TOPIC_ALIGNED_DEPTH_IMAGE,
+    TOPIC_ALIGNED_DEPTH_INFO,
     TOPIC_COLOR_IMAGE,
     TOPIC_COLOR_INFO,
     TOPIC_IMU,
@@ -56,7 +58,12 @@ class TfResolver:
     skipped_frames: List[str] = field(default_factory=list)
 
     def lookup(
-        self, target_frame: str, source_frame: str, stamp_ns: int
+        self,
+        target_frame: str,
+        source_frame: str,
+        stamp_ns: int,
+        *,
+        record_skip: bool = True,
     ) -> Optional[np.ndarray]:
         """Look up target<-source transform, clamping or falling back on edge cases."""
         if source_frame == target_frame:
@@ -86,7 +93,7 @@ class TfResolver:
         except tf2_ros.TransformException:
             pass
 
-        if source_frame not in self.skipped_frames:
+        if record_skip and source_frame not in self.skipped_frames:
             self.skipped_frames.append(source_frame)
         return None
 
@@ -148,6 +155,7 @@ def _scan_bag_metadata(bag_dir: Path):
     aligned_depth_count = 0
     raw_depth_count = 0
     color_info_msg = None
+    aligned_depth_info_msg = None
     depth_info_msg = None
 
     while reader.has_next():
@@ -175,6 +183,8 @@ def _scan_bag_metadata(bag_dir: Path):
             raw_depth_count += 1
         elif topic == TOPIC_COLOR_INFO:
             color_info_msg = deserialize_message(raw_data, msg_cls)
+        elif topic == TOPIC_ALIGNED_DEPTH_INFO:
+            aligned_depth_info_msg = deserialize_message(raw_data, msg_cls)
         elif topic == TOPIC_RAW_DEPTH_INFO:
             depth_info_msg = deserialize_message(raw_data, msg_cls)
     del reader
@@ -191,6 +201,7 @@ def _scan_bag_metadata(bag_dir: Path):
         aligned_depth_count,
         raw_depth_count,
         color_info_msg,
+        aligned_depth_info_msg,
         depth_info_msg,
     )
 
@@ -202,6 +213,11 @@ def _select_depth_source(
     resolver: TfResolver,
 ) -> Tuple[str, Optional[str], Optional[np.ndarray]]:
     if aligned_count > 0:
+        if "color" not in camera_intrinsics:
+            raise RuntimeError(
+                "Aligned depth extraction requires color or "
+                "aligned_depth_to_color CameraInfo messages"
+            )
         return "aligned", TOPIC_ALIGNED_DEPTH_IMAGE, None
     if raw_count == 0:
         return "none", None, None
@@ -226,20 +242,56 @@ def _select_depth_source(
 
 
 def _extract_pointcloud_xyz_intensity(msg) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    xyz = pc2.read_points_numpy(msg, field_names=["x", "y", "z"], skip_nans=False)
-    xyz = np.asarray(xyz, dtype=np.float32).reshape((-1, 3))
+    field_names = {f.name for f in msg.fields}
+    has_intensity = "intensity" in field_names
+    requested_fields = (
+        ["x", "y", "z", "intensity"] if has_intensity else ["x", "y", "z"]
+    )
+
+    structured = pc2.read_points(msg, field_names=requested_fields, skip_nans=False)
+    if len(structured) == 0:
+        empty_xyz = np.empty((0, 3), dtype=np.float32)
+        empty_intensity = np.empty((0,), dtype=np.float32) if has_intensity else None
+        return empty_xyz, empty_intensity
+
+    xyz = np.column_stack(
+        [
+            np.asarray(structured["x"], dtype=np.float32),
+            np.asarray(structured["y"], dtype=np.float32),
+            np.asarray(structured["z"], dtype=np.float32),
+        ]
+    )
     finite_mask = np.all(np.isfinite(xyz), axis=1)
     xyz = xyz[finite_mask]
 
-    field_names = {f.name for f in msg.fields}
     intensity = None
-    if "intensity" in field_names:
-        raw_intensity = pc2.read_points_numpy(
-            msg, field_names=["intensity"], skip_nans=False
+    if has_intensity:
+        raw_intensity = np.asarray(structured["intensity"], dtype=np.float32).reshape(
+            -1
         )
-        raw_intensity = np.asarray(raw_intensity, dtype=np.float32).reshape(-1)
         intensity = raw_intensity[finite_mask]
     return xyz, intensity
+
+
+def _resolve_livox_imu_transform(
+    resolver: TfResolver,
+    msg_frame_id: str,
+    lidar_frame_override: Optional[str],
+    stamp_ns: int,
+) -> Optional[np.ndarray]:
+    if lidar_frame_override:
+        return resolver.lookup(TARGET_ROOT_FRAME, lidar_frame_override, stamp_ns)
+
+    src_frame = msg_frame_id or DEFAULT_LIDAR_FRAME
+    if src_frame == LIVOX_DRIVER_IMU_FRAME:
+        t_pelvis_imu = resolver.lookup(
+            TARGET_ROOT_FRAME, src_frame, stamp_ns, record_skip=False
+        )
+        if t_pelvis_imu is not None:
+            return t_pelvis_imu
+        return resolver.lookup(TARGET_ROOT_FRAME, DEFAULT_LIDAR_FRAME, stamp_ns)
+
+    return resolver.lookup(TARGET_ROOT_FRAME, src_frame, stamp_ns)
 
 
 def _find_nearest_color_frame(
@@ -418,12 +470,17 @@ def extract_capture_bundle(
         aligned_depth_count,
         raw_depth_count,
         color_info_msg,
+        aligned_depth_info_msg,
         depth_info_msg,
     ) = _scan_bag_metadata(bag_dir)
 
+    effective_color_info_msg = color_info_msg
+    if effective_color_info_msg is None and aligned_depth_count > 0:
+        effective_color_info_msg = aligned_depth_info_msg
+
     camera_intrinsics: Dict[str, Dict[str, object]] = {}
-    if color_info_msg is not None:
-        camera_intrinsics["color"] = _camera_info_to_dict(color_info_msg)
+    if effective_color_info_msg is not None:
+        camera_intrinsics["color"] = _camera_info_to_dict(effective_color_info_msg)
     if depth_info_msg is not None:
         camera_intrinsics["depth"] = _camera_info_to_dict(depth_info_msg)
 
@@ -486,10 +543,9 @@ def extract_capture_bundle(
         elif topic == TOPIC_IMU:
             msg = deserialize_message(raw_data, msg_cls)
             stamp_ns = _stamp_to_ns(msg.header.stamp) or bag_t_ns
-            src_frame = (
-                lidar_frame_override or msg.header.frame_id or DEFAULT_LIDAR_FRAME
+            t_pelvis_imu = _resolve_livox_imu_transform(
+                resolver, msg.header.frame_id, lidar_frame_override, stamp_ns
             )
-            t_pelvis_imu = resolver.lookup(TARGET_ROOT_FRAME, src_frame, stamp_ns)
             if t_pelvis_imu is None:
                 continue
             acc_s = np.array(
@@ -542,7 +598,7 @@ def extract_capture_bundle(
         rgbd_dir,
         color_frames,
         depth_frames,
-        color_info_msg,
+        effective_color_info_msg,
         depth_source,
         camera_intrinsics,
         t_color_depth,

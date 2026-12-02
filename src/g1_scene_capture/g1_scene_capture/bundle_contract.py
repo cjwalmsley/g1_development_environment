@@ -8,6 +8,7 @@ RAW_CAPTURE_SCHEMA_VERSION = 1
 
 TARGET_ROOT_FRAME = "pelvis"
 DEFAULT_LIDAR_FRAME = "mid360_link"
+LIVOX_DRIVER_IMU_FRAME = "livox_frame"
 DEFAULT_COLOR_OPTICAL_FRAME = "d435_color_optical_frame"
 DEFAULT_DEPTH_OPTICAL_FRAME = "d435_depth_optical_frame"
 

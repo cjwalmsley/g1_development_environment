@@ -136,6 +136,50 @@ def _make_lidar_cloud(frame_id: str, stamp_ns: int, points_xyzi: np.ndarray) -> 
     return msg
 
 
+def _make_livox_mixed_dtype_cloud(
+    frame_id: str, stamp_ns: int, points_xyzi: np.ndarray
+) -> "PointCloud2":
+    """Build a Livox Mid-360 xfer_format=0 PointCloud2 with mixed dtypes."""
+    msg = PointCloud2()
+    msg.header.stamp = _stamp_from_ns(stamp_ns)
+    msg.header.frame_id = frame_id
+    msg.height = 1
+    msg.width = len(points_xyzi)
+    msg.fields = [
+        PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+        PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+        PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+        PointField(
+            name="intensity", offset=12, datatype=PointField.FLOAT32, count=1
+        ),
+        PointField(name="tag", offset=16, datatype=PointField.UINT8, count=1),
+        PointField(name="line", offset=17, datatype=PointField.UINT8, count=1),
+        PointField(
+            name="timestamp", offset=18, datatype=PointField.FLOAT64, count=1
+        ),
+    ]
+    msg.is_bigendian = False
+    msg.point_step = 26
+    msg.row_step = 26 * len(points_xyzi)
+    msg.is_dense = False
+    buf = bytearray()
+    for idx, row in enumerate(points_xyzi):
+        buf.extend(
+            struct.pack(
+                "<ffffBBd",
+                float(row[0]),
+                float(row[1]),
+                float(row[2]),
+                float(row[3]),
+                0,
+                idx % 4,
+                float(stamp_ns),
+            )
+        )
+    msg.data = bytes(buf)
+    return msg
+
+
 def _write_bag(bag_dir: str, records):
     """Write `(topic, msg_type_str, msg, stamp_ns)` entries to a sqlite3 ROS 2 bag."""
     writer = rosbag2_py.SequentialWriter()
@@ -812,3 +856,242 @@ class TestExtractCaptureIntegration:
         assert meta["mode"] == "static"
         assert meta["scene_name"] == "conveyor_cell"
         assert meta["item_name"] is None
+
+    def test_livox_mixed_dtype_pointcloud_extraction(self, tmp_path):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "livox_mixed_bag"
+        out_dir = tmp_path / "livox_mixed_out"
+        t0 = 1_700_000_000_000_000_000
+        t1 = t0 + 100_000_000
+        t2 = t0 + 200_000_000
+
+        tf_static_msg = TFMessage(
+            transforms=[
+                _make_tf("pelvis", "mid360_link", t0, xyz=(0.1, 0.0, 0.65)),
+            ]
+        )
+        pts = np.array(
+            [
+                [1.0, 0.5, -0.2, 42.0],
+                [float("nan"), 0.0, 0.0, 0.0],
+                [0.2, -0.3, 0.1, 100.0],
+            ],
+            dtype=np.float32,
+        )
+        mixed_cloud = _make_livox_mixed_dtype_cloud("mid360_link", t1, pts)
+        empty_cloud = _make_livox_mixed_dtype_cloud(
+            "mid360_link", t2, np.empty((0, 4), dtype=np.float32)
+        )
+
+        _write_bag(
+            str(bag_dir),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                ("/livox/lidar", "sensor_msgs/msg/PointCloud2", mixed_cloud, t1),
+                ("/livox/lidar", "sensor_msgs/msg/PointCloud2", empty_cloud, t2),
+            ],
+        )
+
+        rc = extract_main(["--bag", str(bag_dir), "--output", str(out_dir)])
+        assert rc == 0
+
+        meta = yaml.safe_load((out_dir / "metadata.yaml").read_text())
+        assert meta["lidar_summary"]["frame_count"] == 2
+        assert meta["lidar_summary"]["point_count"] == 2
+
+        points_all = np.load(out_dir / "lidar" / "points_pelvis.npy")
+        expected_pts = np.array(
+            [
+                [1.1, 0.5, 0.45],
+                [0.3, -0.3, 0.75],
+            ],
+            dtype=np.float32,
+        )
+        np.testing.assert_allclose(points_all, expected_pts, atol=1e-4)
+        intensities_all = np.load(out_dir / "lidar" / "intensities.npy")
+        np.testing.assert_allclose(intensities_all, [42.0, 100.0], atol=1e-4)
+
+    def test_imu_livox_frame_falls_back_to_mid360_link(self, tmp_path):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "imu_fallback_bag"
+        out_dir = tmp_path / "imu_fallback_out"
+        t0 = 1_700_000_000_000_000_000
+        t1 = t0 + 100_000_000
+
+        # 180 deg roll around X on mid360_link; no livox_frame in TF.
+        q_roll_pi = (1.0, 0.0, 0.0, 0.0)
+        tf_static_msg = TFMessage(
+            transforms=[
+                _make_tf("pelvis", "torso_link", t0, xyz=(0.0, 0.0, 0.25)),
+                _make_tf(
+                    "torso_link",
+                    "mid360_link",
+                    t0,
+                    xyz=(0.1, 0.0, 0.4),
+                    xyzw=q_roll_pi,
+                ),
+            ]
+        )
+
+        imu_msg = Imu()
+        imu_msg.header.stamp = _stamp_from_ns(t1)
+        imu_msg.header.frame_id = "livox_frame"
+        imu_msg.linear_acceleration.z = -9.81
+
+        _write_bag(
+            str(bag_dir),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                ("/livox/imu", "sensor_msgs/msg/Imu", imu_msg, t1),
+            ],
+        )
+
+        rc = extract_main(["--bag", str(bag_dir), "--output", str(out_dir)])
+        assert rc == 0
+
+        meta = yaml.safe_load((out_dir / "metadata.yaml").read_text())
+        assert meta["imu_summary"]["sample_count"] == 1
+        np.testing.assert_allclose(
+            meta["imu_summary"]["gravity_direction_pelvis"],
+            [0.0, 0.0, -1.0],
+            atol=1e-5,
+        )
+        assert "livox_frame" not in meta["tf_diagnostics"]["skipped_tf_frames"]
+
+    def test_imu_livox_frame_uses_explicit_tf_when_present(self, tmp_path):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "imu_explicit_bag"
+        out_dir = tmp_path / "imu_explicit_out"
+        t0 = 1_700_000_000_000_000_000
+        t1 = t0 + 100_000_000
+
+        q_roll_pi = (1.0, 0.0, 0.0, 0.0)
+        tf_static_msg = TFMessage(
+            transforms=[
+                _make_tf("pelvis", "mid360_link", t0),
+                _make_tf("pelvis", "livox_frame", t0, xyzw=q_roll_pi),
+            ]
+        )
+
+        imu_msg = Imu()
+        imu_msg.header.stamp = _stamp_from_ns(t1)
+        imu_msg.header.frame_id = "livox_frame"
+        imu_msg.linear_acceleration.z = -9.81
+
+        _write_bag(
+            str(bag_dir),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                ("/livox/imu", "sensor_msgs/msg/Imu", imu_msg, t1),
+            ],
+        )
+
+        rc = extract_main(["--bag", str(bag_dir), "--output", str(out_dir)])
+        assert rc == 0
+
+        imu_npz = np.load(out_dir / "imu" / "samples.npz")
+        np.testing.assert_allclose(
+            imu_npz["linear_acceleration_pelvis"][0], [0.0, 0.0, 9.81], atol=1e-4
+        )
+
+    def test_aligned_depth_falls_back_to_aligned_camera_info(self, tmp_path):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "aligned_info_fallback_bag"
+        out_dir = tmp_path / "aligned_info_fallback_out"
+        t0 = 1_700_000_000_000_000_000
+        t1 = t0 + 100_000_000
+
+        tf_static_msg = TFMessage(
+            transforms=[_make_tf("pelvis", "d435_color_optical_frame", t0)]
+        )
+        aligned_info = _make_camera_info(
+            "d435_color_optical_frame", t0, 8, 6, 520.0, 520.0, 4.0, 3.0
+        )
+        color_msg = _make_color_image(
+            "d435_color_optical_frame", t1, np.zeros((6, 8, 3), dtype=np.uint8)
+        )
+        aligned_mm = np.zeros((6, 8), dtype=np.uint16)
+        aligned_mm[2, 3] = 1750
+        aligned_msg = _make_depth_image_16uc1(
+            "d435_color_optical_frame", t1, aligned_mm
+        )
+
+        _write_bag(
+            str(bag_dir),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                (
+                    "/camera/d435/aligned_depth_to_color/camera_info",
+                    "sensor_msgs/msg/CameraInfo",
+                    aligned_info,
+                    t0,
+                ),
+                (
+                    "/camera/d435/color/image_raw",
+                    "sensor_msgs/msg/Image",
+                    color_msg,
+                    t1,
+                ),
+                (
+                    "/camera/d435/aligned_depth_to_color/image_raw",
+                    "sensor_msgs/msg/Image",
+                    aligned_msg,
+                    t1,
+                ),
+            ],
+        )
+
+        rc = extract_main(["--bag", str(bag_dir), "--output", str(out_dir)])
+        assert rc == 0
+
+        meta = yaml.safe_load((out_dir / "metadata.yaml").read_text())
+        assert meta["depth_source"] == "aligned"
+        assert meta["camera_intrinsics"]["color"]["fx"] == pytest.approx(520.0)
+        rgbd_frame = np.load(out_dir / "rgbd" / "frame_0000.npz")
+        assert rgbd_frame["depth_m"][2, 3] == pytest.approx(1.75, abs=1e-4)
+
+    def test_aligned_depth_without_camera_info_raises(self, tmp_path):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_dir = tmp_path / "aligned_missing_info_bag"
+        out_dir = tmp_path / "aligned_missing_info_out"
+        t0 = 1_700_000_000_000_000_000
+        t1 = t0 + 100_000_000
+
+        tf_static_msg = TFMessage(
+            transforms=[_make_tf("pelvis", "d435_color_optical_frame", t0)]
+        )
+        color_msg = _make_color_image(
+            "d435_color_optical_frame", t1, np.zeros((6, 8, 3), dtype=np.uint8)
+        )
+        aligned_mm = np.ones((6, 8), dtype=np.uint16) * 1000
+        aligned_msg = _make_depth_image_16uc1(
+            "d435_color_optical_frame", t1, aligned_mm
+        )
+
+        _write_bag(
+            str(bag_dir),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                (
+                    "/camera/d435/color/image_raw",
+                    "sensor_msgs/msg/Image",
+                    color_msg,
+                    t1,
+                ),
+                (
+                    "/camera/d435/aligned_depth_to_color/image_raw",
+                    "sensor_msgs/msg/Image",
+                    aligned_msg,
+                    t1,
+                ),
+            ],
+        )
+
+        with pytest.raises(RuntimeError, match="CameraInfo"):
+            extract_main(["--bag", str(bag_dir), "--output", str(out_dir)])
+        assert not out_dir.exists()
