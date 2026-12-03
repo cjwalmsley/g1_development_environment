@@ -55,6 +55,17 @@ def resolve_scene_yaml_path(
     )
 
 
+def _deduplicate_stl_triangles(
+    raw_verts: np.ndarray, tri_count: int, format_label: str
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Validate finiteness and deduplicate STL triangle vertices."""
+    if not np.all(np.isfinite(raw_verts)):
+        raise ValueError(f"{format_label} STL contains non-finite vertex coordinates")
+    vertices, inverse = np.unique(raw_verts, axis=0, return_inverse=True)
+    faces = inverse.reshape(tri_count, 3).astype(np.uint32)
+    return vertices, faces
+
+
 def _load_binary_stl(data: bytes, tri_count: int) -> Tuple[np.ndarray, np.ndarray]:
     """Decode binary STL bytes into deduplicated (V, 3) vertices and (F, 3) faces."""
     tri_dtype = np.dtype(
@@ -66,11 +77,7 @@ def _load_binary_stl(data: bytes, tri_count: int) -> Tuple[np.ndarray, np.ndarra
     )
     records = np.frombuffer(data, dtype=tri_dtype, offset=84, count=tri_count)
     raw_verts = records["vertices"].reshape(-1, 3).astype(np.float64)
-    if not np.all(np.isfinite(raw_verts)):
-        raise ValueError("Binary STL contains non-finite vertex coordinates")
-    vertices, inverse = np.unique(raw_verts, axis=0, return_inverse=True)
-    faces = inverse.reshape(tri_count, 3).astype(np.uint32)
-    return vertices, faces
+    return _deduplicate_stl_triangles(raw_verts, tri_count, "Binary")
 
 
 def _load_ascii_stl(text: str) -> Tuple[np.ndarray, np.ndarray]:
@@ -90,12 +97,7 @@ def _load_ascii_stl(text: str) -> Tuple[np.ndarray, np.ndarray]:
         )
 
     raw_verts = np.asarray(verts_list, dtype=np.float64)
-    if not np.all(np.isfinite(raw_verts)):
-        raise ValueError("ASCII STL contains non-finite vertex coordinates")
-    tri_count = len(raw_verts) // 3
-    vertices, inverse = np.unique(raw_verts, axis=0, return_inverse=True)
-    faces = inverse.reshape(tri_count, 3).astype(np.uint32)
-    return vertices, faces
+    return _deduplicate_stl_triangles(raw_verts, len(raw_verts) // 3, "ASCII")
 
 
 def load_stl_mesh(stl_path: Path | str) -> Tuple[np.ndarray, np.ndarray]:
@@ -189,31 +191,55 @@ def _matrix_to_transform_stamped(
     return tf_msg
 
 
-def build_world_to_pelvis_transform(
-    bundle: Mapping[str, Any], stamp: Any
+def _build_bundle_transform(
+    bundle: Mapping[str, Any], stamp: Any, *, invert: bool
 ) -> TransformStamped:
-    """Construct the static TransformStamped from world to pelvis."""
+    """Build a world/pelvis TransformStamped (inverted for MoveIt fixed transforms)."""
     t_wp = np.asarray(bundle["T_world_pelvis"], dtype=np.float64)
+    matrix = np.linalg.inv(t_wp) if invert else t_wp
     return _matrix_to_transform_stamped(
-        t_wp,
+        matrix,
         str(bundle.get("frame_id", WORLD_FRAME)),
         str(bundle.get("robot_root_frame", TARGET_ROOT_FRAME)),
         stamp,
     )
+
+
+def build_world_to_pelvis_transform(
+    bundle: Mapping[str, Any], stamp: Any
+) -> TransformStamped:
+    """Construct the static TransformStamped from world to pelvis."""
+    return _build_bundle_transform(bundle, stamp, invert=False)
 
 
 def build_fixed_frame_transform(
     bundle: Mapping[str, Any], stamp: Any
 ) -> TransformStamped:
     """Construct MoveIt fixed_frame_transforms entry (T_pelvis_world)."""
-    t_wp = np.asarray(bundle["T_world_pelvis"], dtype=np.float64)
-    t_pw = np.linalg.inv(t_wp)
-    return _matrix_to_transform_stamped(
-        t_pw,
-        str(bundle.get("frame_id", WORLD_FRAME)),
-        str(bundle.get("robot_root_frame", TARGET_ROOT_FRAME)),
-        stamp,
-    )
+    # MoveIt's Transforms::setTransform checks child_frame_id == target_frame
+    # ('pelvis') and stores T_pelvis_world under key header.frame_id ('world').
+    return _build_bundle_transform(bundle, stamp, invert=True)
+
+
+def _init_collision_object(
+    entry: Mapping[str, Any], frame_id: str, stamp: Any
+) -> CollisionObject:
+    """Create a base CollisionObject with header, id, and ADD operation."""
+    co = CollisionObject()
+    co.header.stamp = stamp
+    co.header.frame_id = frame_id
+    co.id = str(entry["id"])
+    co.operation = CollisionObject.ADD
+    return co
+
+
+def _maybe_append_color(
+    object_colors: List[ObjectColor], object_id: str, entry: Mapping[str, Any]
+) -> None:
+    """Append an ObjectColor if the manifest entry provides color_rgba."""
+    rgba = entry.get("color_rgba")
+    if rgba is not None:
+        object_colors.append(_color_from_rgba(object_id, rgba))
 
 
 def build_planning_scene_msg(
@@ -242,25 +268,17 @@ def build_planning_scene_msg(
                 f"Box primitive '{prim_entry.get('id')}' requires 3 positive dimensions"
             )
 
-        co = CollisionObject()
-        co.header.stamp = stamp
-        co.header.frame_id = frame_id
-        co.id = str(prim_entry["id"])
-        co.operation = CollisionObject.ADD
-
+        co = _init_collision_object(prim_entry, frame_id, stamp)
         solid = SolidPrimitive()
         solid.type = SolidPrimitive.BOX
         solid.dimensions = dims
         co.primitives.append(solid)
         co.primitive_poses.append(_pose_from_dict(prim_entry.get("pose", {})))
         collision_objects.append(co)
-
-        if "color_rgba" in prim_entry and prim_entry["color_rgba"] is not None:
-            object_colors.append(_color_from_rgba(co.id, prim_entry["color_rgba"]))
+        _maybe_append_color(object_colors, co.id, prim_entry)
 
     for mesh_entry in bundle.get("meshes", []) or []:
-        rel_file = str(mesh_entry["file"])
-        stl_path = resolved_dir / rel_file
+        stl_path = resolved_dir / str(mesh_entry["file"])
         vertices, faces = load_stl_mesh(stl_path)
 
         scale_raw = mesh_entry.get("scale", [1.0, 1.0, 1.0])
@@ -276,17 +294,11 @@ def build_planning_scene_msg(
             for f in faces
         ]
 
-        co = CollisionObject()
-        co.header.stamp = stamp
-        co.header.frame_id = frame_id
-        co.id = str(mesh_entry["id"])
-        co.operation = CollisionObject.ADD
+        co = _init_collision_object(mesh_entry, frame_id, stamp)
         co.meshes.append(mesh_msg)
         co.mesh_poses.append(_pose_from_dict(mesh_entry.get("pose", {})))
         collision_objects.append(co)
-
-        if "color_rgba" in mesh_entry and mesh_entry["color_rgba"] is not None:
-            object_colors.append(_color_from_rgba(co.id, mesh_entry["color_rgba"]))
+        _maybe_append_color(object_colors, co.id, mesh_entry)
 
     scene_msg.world.collision_objects = collision_objects
     scene_msg.object_colors = object_colors

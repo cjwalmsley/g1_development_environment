@@ -280,6 +280,15 @@ def _build_export_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_target_output_dir(
+    output: Optional[str], target: str, subdir: str
+) -> Optional[Path]:
+    if output is None:
+        return None
+    base = Path(output)
+    return base / subdir if target == "all" else base
+
+
 def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the simulation and/or MoveIt 2 scene export CLI."""
     parser = _build_export_parser()
@@ -288,14 +297,9 @@ def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
 
     target = str(args.target)
     if target in ("all", "mujoco"):
-        mujoco_out = (
-            Path(args.output) / "mujoco"
-            if args.output is not None and target == "all"
-            else args.output
-        )
         result = export_mujoco_scene(
             scene_dir,
-            output_dir=mujoco_out,
+            output_dir=_resolve_target_output_dir(args.output, target, "mujoco"),
             g1_mjcf_path=args.g1_mjcf,
             urdf_path=args.urdf,
         )
@@ -311,12 +315,10 @@ def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     if target in ("all", "moveit"):
-        moveit_out = (
-            Path(args.output) / "moveit"
-            if args.output is not None and target == "all"
-            else args.output
+        moveit_result = export_moveit_scene(
+            scene_dir,
+            output_dir=_resolve_target_output_dir(args.output, target, "moveit"),
         )
-        moveit_result = export_moveit_scene(scene_dir, output_dir=moveit_out)
         print(
             f"Exported MoveIt scene -> {moveit_result.scene_yaml_path}\n"
             f"  primitives: {len(moveit_result.primitive_ids)} "
