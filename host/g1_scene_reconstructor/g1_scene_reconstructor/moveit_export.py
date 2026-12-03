@@ -61,8 +61,10 @@ def _export_collision_stls(
     for idx, src_path in enumerate(col_mesh_paths):
         stem = src_path.stem or f"static_obstacle_hull_{idx:03d}"
         dest_name = f"{stem}.stl"
-        if dest_name in used_names:
-            dest_name = f"{stem}_{idx:03d}.stl"
+        suffix_idx = idx
+        while dest_name in used_names:
+            dest_name = f"{stem}_{suffix_idx:03d}.stl"
+            suffix_idx += 1
         used_names.add(dest_name)
         dest_path = meshes_dir / dest_name
 
@@ -179,7 +181,9 @@ def export_moveit_scene(
     moveit_dir.mkdir(parents=True, exist_ok=True)
     meshes_dir = moveit_dir / "meshes"
 
-    _, col_mesh_paths = resolve_obstacle_asset_paths(resolved_scene_dir, scene_meta)
+    _, col_mesh_paths = resolve_obstacle_asset_paths(
+        resolved_scene_dir, scene_meta, require_visual=False
+    )
     exported_stls, rel_stl_paths = _export_collision_stls(col_mesh_paths, meshes_dir)
 
     scene_payload, primitive_ids, mesh_ids = _build_moveit_scene_dict(

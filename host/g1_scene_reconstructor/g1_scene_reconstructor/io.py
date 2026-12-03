@@ -213,15 +213,22 @@ def save_obstacle_collision_hulls(
 
 
 def resolve_obstacle_asset_paths(
-    scene_dir: Path, scene_meta: SceneMeta
+    scene_dir: Path,
+    scene_meta: SceneMeta,
+    *,
+    require_visual: bool = True,
 ) -> Tuple[Optional[Path], List[Path]]:
-    """Resolve existing static obstacle visual and collision mesh paths in scene_dir."""
+    """Resolve static obstacle visual and collision mesh paths in scene_dir."""
     vis_path: Optional[Path] = None
     vis_rel = scene_meta.artifacts.get("static_obstacles_visual_mesh")
     if isinstance(vis_rel, str) and vis_rel:
         candidate = scene_dir / vis_rel
         if candidate.is_file():
             vis_path = candidate
+        elif require_visual:
+            raise FileNotFoundError(
+                f"Missing static obstacle visual mesh '{vis_rel}' at {candidate}"
+            )
 
     col_paths: List[Path] = []
     for key in (
@@ -229,13 +236,20 @@ def resolve_obstacle_asset_paths(
         "static_obstacles_collision_meshes_obj",
     ):
         raw_list = scene_meta.artifacts.get(key)
-        if isinstance(raw_list, list) and raw_list:
-            resolved = [
-                scene_dir / str(rel)
-                for rel in raw_list
-                if isinstance(rel, str) and (scene_dir / rel).is_file()
-            ]
-            if resolved:
-                col_paths = resolved
-                break
+        if raw_list is None:
+            continue
+        if not isinstance(raw_list, list):
+            raise ValueError(f"{key} must be a list of relative mesh paths")
+        for rel in raw_list:
+            if not isinstance(rel, str) or not rel:
+                raise ValueError(
+                    f"{key} entries must be non-empty path strings, got {rel!r}"
+                )
+            candidate = scene_dir / rel
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    f"Missing static obstacle collision mesh '{rel}' at {candidate}"
+                )
+            col_paths.append(candidate)
+        break
     return vis_path, col_paths

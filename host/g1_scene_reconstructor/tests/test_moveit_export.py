@@ -230,7 +230,7 @@ def test_moveit_export_handles_empty_obstacles_obj_fallback_and_custom_output(
     bundle = _load_moveit_yaml(custom_out / "scene.yaml")
     assert bundle["meshes"] == []
 
-    # Now test OBJ-only obstacle fallback (no STL list in scene_meta.yaml).
+    # Now test OBJ-only obstacle fallback (STL key absent in scene_meta.yaml).
     meta_path = empty_scene / "scene_meta.yaml"
     with open(meta_path, "r", encoding="utf-8") as handle:
         raw_meta = yaml.safe_load(handle)
@@ -241,7 +241,7 @@ def test_moveit_export_handles_empty_obstacles_obj_fallback_and_custom_output(
     box = trimesh.creation.box(extents=[0.1, 0.2, 0.3])
     box.export(str(obj_path))
 
-    raw_meta["artifacts"]["static_obstacles_collision_meshes_stl"] = []
+    raw_meta["artifacts"].pop("static_obstacles_collision_meshes_stl", None)
     raw_meta["artifacts"]["static_obstacles_collision_meshes_obj"] = [obj_rel]
     with open(meta_path, "w", encoding="utf-8") as handle:
         yaml.safe_dump(raw_meta, handle, sort_keys=False)
@@ -252,3 +252,127 @@ def test_moveit_export_handles_empty_obstacles_obj_fallback_and_custom_output(
     assert res.mesh_stl_paths[0].suffix == ".stl"
     loaded = trimesh.load(str(res.mesh_stl_paths[0]), force="mesh")
     assert isinstance(loaded, trimesh.Trimesh) and len(loaded.faces) > 0
+
+
+def test_explicit_empty_stl_override_clears_obstacles_without_obj_fallback(
+    tmp_path: Path,
+):
+    """Setting static_obstacles_collision_meshes_stl: [] disables obstacles."""
+    from g1_scene_reconstructor.cli import export_scene_main
+
+    scene_dir = _build_reconstructed_scene(
+        tmp_path, name="clear_obs", include_obstacles=True
+    )
+    assert export_scene_main(["--scene", str(scene_dir), "--target", "moveit"]) == 0
+    assert list((scene_dir / "moveit" / "meshes").glob("*.stl"))
+
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        raw_meta = yaml.safe_load(handle)
+
+    # Keep OBJ hulls populated; clearing the STL list must still clear obstacles.
+    assert raw_meta["artifacts"]["static_obstacles_collision_meshes_obj"]
+    raw_meta["artifacts"]["static_obstacles_collision_meshes_stl"] = []
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+
+    assert export_scene_main(["--scene", str(scene_dir), "--target", "moveit"]) == 0
+    bundle = _load_moveit_yaml(scene_dir / "moveit" / "scene.yaml")
+    assert bundle["meshes"] == []
+    assert list((scene_dir / "moveit" / "meshes").glob("*.stl")) == []
+
+
+def test_missing_obstacle_mesh_paths_raise_file_not_found(tmp_path: Path):
+    """Typo'd or missing obstacle paths in scene_meta.yaml fail loudly."""
+    import pytest
+
+    from g1_scene_reconstructor.io import load_scene_meta, resolve_obstacle_asset_paths
+    from g1_scene_reconstructor.moveit_export import export_moveit_scene
+
+    scene_dir = _build_reconstructed_scene(
+        tmp_path, name="missing_obs", include_obstacles=True
+    )
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        raw_meta = yaml.safe_load(handle)
+
+    orig_stls = list(raw_meta["artifacts"]["static_obstacles_collision_meshes_stl"])
+    raw_meta["artifacts"]["static_obstacles_collision_meshes_stl"] = [
+        "meshes/collision/does_not_exist.stl"
+    ]
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+
+    with pytest.raises(FileNotFoundError, match="does_not_exist.stl"):
+        export_moveit_scene(scene_dir)
+
+    raw_meta["artifacts"]["static_obstacles_collision_meshes_stl"] = orig_stls
+    raw_meta["artifacts"]["static_obstacles_visual_mesh"] = "meshes/missing_visual.obj"
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+
+    with pytest.raises(FileNotFoundError, match="missing_visual.obj"):
+        resolve_obstacle_asset_paths(scene_dir, load_scene_meta(meta_path))
+
+    vis_path, col_paths = resolve_obstacle_asset_paths(
+        scene_dir, load_scene_meta(meta_path), require_visual=False
+    )
+    assert vis_path is None
+    assert len(col_paths) == len(orig_stls)
+
+    res = export_moveit_scene(scene_dir)
+    assert len(res.mesh_stl_paths) == len(orig_stls)
+
+
+def test_export_scene_output_layout_with_target_all(tmp_path: Path):
+    """export-scene --output with default --target all nests mujoco/ and moveit/."""
+    from g1_scene_reconstructor.cli import export_scene_main
+
+    scene_dir = _build_reconstructed_scene(
+        tmp_path, name="all_layout", include_obstacles=True
+    )
+    custom_all_out = tmp_path / "custom_all_out"
+    rc = export_scene_main(["--scene", str(scene_dir), "--output", str(custom_all_out)])
+    assert rc == 0
+    assert (custom_all_out / "mujoco" / "scene.xml").is_file()
+    assert (custom_all_out / "moveit" / "scene.yaml").is_file()
+
+
+def test_moveit_export_avoids_overwriting_colliding_collision_mesh_stems(
+    tmp_path: Path,
+):
+    """Colliding STL stems across subdirectories do not overwrite earlier meshes."""
+    from g1_scene_reconstructor.moveit_export import export_moveit_scene
+
+    scene_dir = _build_reconstructed_scene(
+        tmp_path, name="colliding_stems", include_obstacles=False
+    )
+
+    specs = [
+        ("meshes/custom/a/hull_002.stl", [0.1, 0.1, 0.1]),
+        ("meshes/custom/b/hull.stl", [0.2, 0.2, 0.2]),
+        ("meshes/custom/c/hull.stl", [0.3, 0.3, 0.3]),
+    ]
+    for rel_path, extents in specs:
+        stl_path = scene_dir / rel_path
+        stl_path.parent.mkdir(parents=True, exist_ok=True)
+        trimesh.creation.box(extents=extents).export(str(stl_path))
+
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        raw_meta = yaml.safe_load(handle)
+
+    raw_meta["artifacts"]["static_obstacles_collision_meshes_stl"] = [
+        rel for rel, _ in specs
+    ]
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+
+    res = export_moveit_scene(scene_dir)
+    assert len(res.mesh_stl_paths) == 3
+    assert len({p.name for p in res.mesh_stl_paths}) == 3
+    for out_stl, (_, expected_extents) in zip(res.mesh_stl_paths, specs):
+        assert out_stl.is_file()
+        loaded = trimesh.load(str(out_stl), force="mesh")
+        assert isinstance(loaded, trimesh.Trimesh)
+        assert np.allclose(loaded.extents, expected_extents, atol=1e-5)

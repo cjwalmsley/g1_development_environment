@@ -251,23 +251,20 @@ class TestPlanningSceneLoaderIntegration:
             tf_ok = False
             while time.monotonic() < deadline:
                 executor.spin_once(timeout_sec=0.05)
-                if (
-                    received_scenes
-                    and tf_buffer.can_transform(
-                        "world", "pelvis", rclpy.time.Time(), timeout=Duration(seconds=0.0)
-                    )
+                if received_scenes and tf_buffer.can_transform(
+                    "world", "pelvis", rclpy.time.Time(), timeout=Duration(seconds=0.0)
                 ):
                     tf_ok = True
                     break
 
-            assert tf_ok, "Did not receive both /tf_static world->pelvis and /planning_scene"
+            assert (
+                tf_ok
+            ), "Did not receive both /tf_static world->pelvis and /planning_scene"
 
             tf_msg = tf_buffer.lookup_transform("world", "pelvis", rclpy.time.Time())
             tr = tf_msg.transform.translation
             rot = tf_msg.transform.rotation
-            assert np.allclose(
-                [tr.x, tr.y, tr.z], t_wp[:3, 3], atol=1e-5
-            )
+            assert np.allclose([tr.x, tr.y, tr.z], t_wp[:3, 3], atol=1e-5)
             assert np.allclose(
                 _quat_to_rot_matrix(rot.x, rot.y, rot.z, rot.w),
                 t_wp[:3, :3],
@@ -287,9 +284,7 @@ class TestPlanningSceneLoaderIntegration:
             t_pw_expected = np.linalg.inv(t_wp)
             ftr = fft.transform.translation
             frot = fft.transform.rotation
-            assert np.allclose(
-                [ftr.x, ftr.y, ftr.z], t_pw_expected[:3, 3], atol=1e-5
-            )
+            assert np.allclose([ftr.x, ftr.y, ftr.z], t_pw_expected[:3, 3], atol=1e-5)
             assert np.allclose(
                 _quat_to_rot_matrix(frot.x, frot.y, frot.z, frot.w),
                 t_pw_expected[:3, :3],
@@ -312,7 +307,9 @@ class TestPlanningSceneLoaderIntegration:
             assert list(floor_co.primitives[0].dimensions) == pytest.approx(
                 [6.0, 6.0, 0.05], abs=1e-6
             )
-            assert floor_co.primitive_poses[0].position.z == pytest.approx(-0.025, abs=1e-6)
+            assert floor_co.primitive_poses[0].position.z == pytest.approx(
+                -0.025, abs=1e-6
+            )
 
             belt_co = co_by_id["conveyor_belt"]
             assert belt_co.header.frame_id == "world"
@@ -347,8 +344,12 @@ class TestPlanningSceneLoaderIntegration:
             loader_node.destroy_node()
             sub_node.destroy_node()
 
+
+class TestMoveItSceneBundleAndStlIo:
+    """ROS-free tests for MoveIt scene.yaml parsing and STL decoding."""
+
     def test_resolve_scene_yaml_path_variants_and_missing_raises(self, tmp_path: Path):
-        from g1_scene_capture.planning_scene_loader import resolve_scene_yaml_path
+        from g1_scene_capture.moveit_scene_bundle import resolve_scene_yaml_path
 
         captures_root = tmp_path / "captures"
         moveit_dir, _, _, _ = _create_moveit_bundle_fixture(
@@ -358,9 +359,84 @@ class TestPlanningSceneLoaderIntegration:
         scene_dir = moveit_dir.parent
 
         assert resolve_scene_yaml_path("cell_a", str(captures_root)) == expected_yaml
-        assert resolve_scene_yaml_path(str(scene_dir), str(captures_root)) == expected_yaml
-        assert resolve_scene_yaml_path(str(moveit_dir), str(captures_root)) == expected_yaml
-        assert resolve_scene_yaml_path(str(expected_yaml), str(captures_root)) == expected_yaml
+        assert (
+            resolve_scene_yaml_path(str(scene_dir), str(captures_root)) == expected_yaml
+        )
+        assert (
+            resolve_scene_yaml_path(str(moveit_dir), str(captures_root))
+            == expected_yaml
+        )
+        assert (
+            resolve_scene_yaml_path(str(expected_yaml), str(captures_root))
+            == expected_yaml
+        )
 
         with pytest.raises(FileNotFoundError):
             resolve_scene_yaml_path("nonexistent_scene", str(captures_root))
+
+    def test_load_moveit_scene_bundle_returns_typed_bundle_and_validates(
+        self, tmp_path: Path
+    ):
+        from g1_scene_capture.moveit_scene_bundle import (
+            MoveItBoxPrimitive,
+            MoveItMeshAsset,
+            MoveItPose,
+            MoveItSceneBundle,
+            load_moveit_scene_bundle,
+        )
+
+        captures_root = tmp_path / "captures"
+        moveit_dir, t_wp, _, _ = _create_moveit_bundle_fixture(
+            captures_root, scene_name="typed_cell"
+        )
+        yaml_path = moveit_dir / "scene.yaml"
+        bundle = load_moveit_scene_bundle(yaml_path)
+
+        assert isinstance(bundle, MoveItSceneBundle)
+        assert bundle.scene_name == "typed_cell"
+        assert isinstance(bundle.T_world_pelvis, np.ndarray)
+        assert np.allclose(bundle.T_world_pelvis, t_wp, atol=1e-6)
+        assert len(bundle.primitives) == 2
+        assert all(isinstance(p, MoveItBoxPrimitive) for p in bundle.primitives)
+        assert bundle.primitives[0].object_id == "floor"
+        assert isinstance(bundle.primitives[0].pose, MoveItPose)
+        assert not hasattr(bundle.primitives[0].pose, "to_pose_msg")
+        assert len(bundle.meshes) == 2
+        assert all(isinstance(m, MoveItMeshAsset) for m in bundle.meshes)
+        assert bundle.meshes[0].file_rel == Path("meshes/obs_bin.stl")
+
+        with open(yaml_path, "r", encoding="utf-8") as handle:
+            raw_bundle = yaml.safe_load(handle)
+
+        bad_type_yaml = tmp_path / "bad_type.yaml"
+        bad_type_bundle = dict(raw_bundle)
+        bad_type_bundle["primitives"] = [
+            {"id": "cyl", "type": "cylinder", "dimensions": [0.1, 0.2]}
+        ]
+        bad_type_yaml.write_text(yaml.safe_dump(bad_type_bundle), encoding="utf-8")
+        with pytest.raises(ValueError, match="Unsupported primitive type"):
+            load_moveit_scene_bundle(bad_type_yaml)
+
+        bad_dims_yaml = tmp_path / "bad_dims.yaml"
+        bad_dims_bundle = dict(raw_bundle)
+        bad_dims_bundle["primitives"] = [
+            {"id": "flat", "type": "box", "dimensions": [1.0, 0.0, 1.0]}
+        ]
+        bad_dims_yaml.write_text(yaml.safe_dump(bad_dims_bundle), encoding="utf-8")
+        with pytest.raises(ValueError, match="positive dimensions"):
+            load_moveit_scene_bundle(bad_dims_yaml)
+
+    def test_stl_io_load_stl_mesh_decodes_binary_and_ascii(self, tmp_path: Path):
+        from g1_scene_capture.stl_io import load_stl_mesh
+
+        bin_stl = tmp_path / "tetra_bin.stl"
+        ascii_stl = tmp_path / "tetra_ascii.stl"
+        _write_binary_tetrahedron_stl(bin_stl)
+        _write_ascii_tetrahedron_stl(ascii_stl)
+
+        for stl_path in (bin_stl, ascii_stl):
+            verts, faces = load_stl_mesh(stl_path)
+            assert verts.shape == (4, 3)
+            assert faces.shape == (4, 3)
+            assert np.all(np.isfinite(verts))
+            assert faces.min() == 0 and faces.max() == 3
