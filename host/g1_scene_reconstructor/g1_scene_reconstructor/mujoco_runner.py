@@ -212,25 +212,38 @@ class MujocoSceneRunner:
         *,
         duration_s: Optional[float] = None,
         realtime: bool = True,
+        render_hz: float = 60.0,
     ) -> int:
         """Open interactive mujoco.viewer window and step simulation until closed."""
+        if render_hz <= 0.0:
+            raise ValueError(f"render_hz must be positive, got {render_hz}")
         dt = float(self.model.opt.timestep)
+        steps_per_frame = max(1, int(round((1.0 / float(render_hz)) / dt)))
         steps_taken = 0
         with mujoco.viewer.launch_passive(self.model, self.data) as viewer:
             while viewer.is_running():
-                step_start = time.perf_counter()
+                frame_start = time.perf_counter()
+                steps_this_frame = 0
+                done = False
                 with viewer.lock():
-                    if duration_s is not None and float(self.data.time) >= float(
-                        duration_s
-                    ):
-                        break
-                    self.step(1)
-                steps_taken += 1
-                viewer.sync()
+                    for _ in range(steps_per_frame):
+                        if duration_s is not None and float(self.data.time) >= float(
+                            duration_s
+                        ):
+                            done = True
+                            break
+                        self.step(1)
+                        steps_this_frame += 1
+                steps_taken += steps_this_frame
+                if steps_this_frame > 0:
+                    viewer.sync()
+                if done:
+                    break
                 if realtime:
-                    remaining = dt - (time.perf_counter() - step_start)
-                    if remaining > 0.0:
-                        time.sleep(remaining)
+                    remaining = (steps_this_frame * dt) - (
+                        time.perf_counter() - frame_start
+                    )
+                    time.sleep(remaining if remaining > 0.0 else 0.001)
         return steps_taken
 
 

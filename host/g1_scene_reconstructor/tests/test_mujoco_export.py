@@ -616,7 +616,10 @@ def test_mujoco_runner_interactive_viewer_loop(tmp_path: Path, monkeypatch):
     import mujoco.viewer
 
     from g1_scene_reconstructor.mujoco_export import export_mujoco_scene
-    from g1_scene_reconstructor.mujoco_runner import run_mujoco_scene
+    from g1_scene_reconstructor.mujoco_runner import (
+        MujocoSceneRunner,
+        run_mujoco_scene,
+    )
     from g1_scene_reconstructor.pipeline import reconstruct_scene
     from g1_scene_reconstructor.types import ReconstructionConfig
     from tests.fixtures import create_synthetic_raw_capture
@@ -631,13 +634,14 @@ def test_mujoco_runner_interactive_viewer_loop(tmp_path: Path, monkeypatch):
     export_mujoco_scene(scene_dir)
 
     class _FakeViewerHandle:
-        def __init__(self) -> None:
+        def __init__(self, max_frames: int = 3) -> None:
+            self.max_frames = max_frames
             self.sync_calls = 0
             self.lock_calls = 0
             self._locked = False
 
         def is_running(self) -> bool:
-            return self.sync_calls < 3
+            return self.sync_calls < self.max_frames
 
         @contextmanager
         def lock(self):
@@ -658,7 +662,7 @@ def test_mujoco_runner_interactive_viewer_loop(tmp_path: Path, monkeypatch):
         def __exit__(self, *args: object) -> None:
             return None
 
-    fake_handle = _FakeViewerHandle()
+    fake_handle = _FakeViewerHandle(max_frames=3)
     monkeypatch.setattr(
         mujoco.viewer,
         "launch_passive",
@@ -669,3 +673,29 @@ def test_mujoco_runner_interactive_viewer_loop(tmp_path: Path, monkeypatch):
     assert result is None
     assert fake_handle.lock_calls == 3
     assert fake_handle.sync_calls == 3
+
+    batched_handle = _FakeViewerHandle(max_frames=3)
+    monkeypatch.setattr(
+        mujoco.viewer,
+        "launch_passive",
+        lambda model, data: batched_handle,
+    )
+    with MujocoSceneRunner(scene_dir) as runner:
+        steps_taken = runner.run_interactive(realtime=False, render_hz=60.0)
+        assert steps_taken == 24
+        assert batched_handle.lock_calls == 3
+        assert batched_handle.sync_calls == 3
+
+    cutoff_handle = _FakeViewerHandle(max_frames=10)
+    monkeypatch.setattr(
+        mujoco.viewer,
+        "launch_passive",
+        lambda model, data: cutoff_handle,
+    )
+    with MujocoSceneRunner(scene_dir) as runner:
+        steps_taken = runner.run_interactive(
+            duration_s=0.006, realtime=False, render_hz=60.0
+        )
+        assert steps_taken == 3
+        assert cutoff_handle.lock_calls == 1
+        assert cutoff_handle.sync_calls == 1
