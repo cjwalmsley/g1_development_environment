@@ -4,6 +4,8 @@ import argparse
 from pathlib import Path
 from typing import Optional, Sequence
 
+from g1_scene_reconstructor.mujoco_export import D435_CAMERA_NAME, export_mujoco_scene
+from g1_scene_reconstructor.mujoco_runner import run_mujoco_scene
 from g1_scene_reconstructor.pipeline import reconstruct_scene
 from g1_scene_reconstructor.preview import preview_scene
 from g1_scene_reconstructor.types import (
@@ -104,20 +106,35 @@ def _build_reconstruct_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_preview_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Display Open3D alignment preview for a reconstructed scene."
-    )
+def _add_scene_dir_args(parser: argparse.ArgumentParser, help_text: str) -> None:
     parser.add_argument(
         "scene_pos",
         nargs="?",
         default=None,
-        help="Reconstructed scene directory containing scene_meta.yaml",
+        help=help_text,
     )
     parser.add_argument(
         "--scene",
         default=None,
-        help="Reconstructed scene directory containing scene_meta.yaml",
+        help=help_text,
+    )
+
+
+def _resolve_scene_dir_arg(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, label: str
+) -> str:
+    scene_path = args.scene or args.scene_pos
+    if not scene_path:
+        parser.error(f"Provide {label} via positional arg or --scene")
+    return str(scene_path)
+
+
+def _build_preview_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Display Open3D alignment preview for a reconstructed scene."
+    )
+    _add_scene_dir_args(
+        parser, "Reconstructed scene directory containing scene_meta.yaml"
     )
     parser.add_argument(
         "--headless",
@@ -208,11 +225,7 @@ def preview_scene_main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the Open3D scene alignment preview CLI."""
     parser = _build_preview_parser()
     args = parser.parse_args(argv)
-    scene_dir = args.scene or args.scene_pos
-    if not scene_dir:
-        parser.error(
-            "Provide a reconstructed scene directory via positional arg or --scene"
-        )
+    scene_dir = _resolve_scene_dir_arg(parser, args, "a reconstructed scene directory")
 
     geoms = preview_scene(
         scene_dir,
@@ -225,4 +238,124 @@ def preview_scene_main(argv: Optional[Sequence[str]] = None) -> int:
         f"Loaded preview for '{scene_dir}': "
         f"{len(geoms.fused_cloud.points)} points, {len(geoms.as_list())} geometries"
     )
+    return 0
+
+
+def _build_export_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Export a reconstructed scene (and any scene_meta.yaml edits) "
+            "to MuJoCo simulation XML."
+        )
+    )
+    _add_scene_dir_args(
+        parser, "Reconstructed scene directory containing scene_meta.yaml"
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Optional output directory override (default: <scene>/mujoco)",
+    )
+    parser.add_argument(
+        "--g1-mjcf",
+        default=None,
+        help="Optional path to source Unitree G1 MJCF XML",
+    )
+    parser.add_argument(
+        "--urdf",
+        default=None,
+        help="Optional path to G1 URDF XML for d435_link camera extrinsics",
+    )
+    return parser
+
+
+def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the simulation scene export CLI."""
+    parser = _build_export_parser()
+    args = parser.parse_args(argv)
+    scene_dir = _resolve_scene_dir_arg(parser, args, "a reconstructed scene directory")
+
+    result = export_mujoco_scene(
+        scene_dir,
+        output_dir=args.output,
+        g1_mjcf_path=args.g1_mjcf,
+        urdf_path=args.urdf,
+    )
+    print(
+        f"Exported MuJoCo scene -> {result.scene_xml_path}\n"
+        f"  robot_xml: {result.robot_xml_path}\n"
+        f"  actuated_joints: {len(result.actuated_joint_names)}, "
+        f"fixed_leg_joints: {len(result.fixed_leg_joint_names)}\n"
+        f"  collision_hulls: {result.collision_hull_count}, "
+        f"visual_obstacles: {result.has_visual_obstacles}\n"
+        f"  camera: {result.camera_name} {result.camera_resolution[0]}x"
+        f"{result.camera_resolution[1]} (fovy={result.camera_fovy_deg:.2f} deg)"
+    )
+    return 0
+
+
+def _build_run_mujoco_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run an exported MuJoCo conveyor workstation scene in interactive "
+            "or headless mode with simulated D435i RGB-D rendering."
+        )
+    )
+    _add_scene_dir_args(parser, "Path to scene directory or mujoco/scene.xml")
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Step simulation without opening an interactive viewer window",
+    )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help=(
+            "Simulation duration in seconds (default: 1.0s headless, unlimited viewer)"
+        ),
+    )
+    parser.add_argument(
+        "--belt-speed",
+        type=float,
+        default=None,
+        help="Optional override for conveyor belt speed in m/s",
+    )
+    parser.add_argument(
+        "--camera",
+        default=D435_CAMERA_NAME,
+        help=f"Camera name for RGB-D rendering (default: {D435_CAMERA_NAME})",
+    )
+    parser.add_argument(
+        "--save-rgbd",
+        default=None,
+        help="Optional directory to save rgb.png and depth_m.npy",
+    )
+    return parser
+
+
+def run_mujoco_scene_main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the MuJoCo workstation simulation launcher CLI."""
+    parser = _build_run_mujoco_parser()
+    args = parser.parse_args(argv)
+    scene_path = _resolve_scene_dir_arg(parser, args, "a scene directory or scene.xml")
+
+    frame = run_mujoco_scene(
+        scene_path,
+        headless=bool(args.headless),
+        duration_s=args.duration,
+        belt_speed_mps=args.belt_speed,
+        render_output_dir=args.save_rgbd,
+        camera_name=args.camera,
+    )
+    if frame is not None:
+        print(
+            f"Ran MuJoCo scene '{scene_path}' to t={frame.sim_time_s:.3f}s; "
+            f"rendered {frame.camera_name} RGB {frame.rgb.shape} & "
+            f"depth {frame.depth_m.shape} "
+            f"(min={float(frame.depth_m.min()):.3f}m, "
+            f"max={float(frame.depth_m.max()):.3f}m)"
+        )
+    else:
+        print(f"Interactive MuJoCo viewer closed for '{scene_path}'")
     return 0

@@ -504,3 +504,46 @@ class ReconstructionResult:
     obstacle_meshes: StaticObstacleMeshResult = field(
         default_factory=StaticObstacleMeshResult.empty
     )
+
+
+@dataclass
+class MujocoExportConfig:
+    """Parameters for MuJoCo upper-body G1 and conveyor scene XML export."""
+
+    timestep_s: float = 0.002
+    integrator: str = "implicitfast"
+    belt_friction: Tuple[float, float, float] = (1.0, 0.005, 0.0001)
+    belt_mass_kg: float = 1000.0
+    belt_velocity_kv: float = 1e5
+    waist_kp: float = 300.0
+    waist_kv: float = 30.0
+    waist_armature: float = 0.02
+    arm_kp: float = 80.0
+    arm_kv: float = 8.0
+    arm_armature: float = 0.01
+    wrist_roll_kp: float = 60.0
+    wrist_roll_kv: float = 6.0
+    wrist_kp: float = 30.0
+    wrist_kv: float = 3.0
+    wrist_armature: float = 0.005
+    hand_kp: float = 5.0
+    hand_kv: float = 0.5
+    hand_armature: float = 0.001
+    validate_compile: bool = True
+
+
+@dataclass
+class MujocoExportResult:
+    """Paths and metadata produced by export_mujoco_scene()."""
+
+    scene_dir: Path
+    mujoco_dir: Path
+    robot_xml_path: Path
+    scene_xml_path: Path
+    actuated_joint_names: List[str]
+    fixed_leg_joint_names: List[str]
+    collision_hull_count: int
+    has_visual_obstacles: bool
+    camera_name: str
+    camera_resolution: Tuple[int, int]
+    camera_fovy_deg: float

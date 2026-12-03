@@ -21,6 +21,19 @@ from g1_scene_reconstructor.kinematics import (
     compute_ankle_sole_points_pelvis,
     compute_g1_link_transforms,
 )
+from g1_scene_reconstructor.mujoco_export import export_mujoco_scene
+from g1_scene_reconstructor.mujoco_robot import (
+    D435_CAMERA_NAME,
+    LOWER_BODY_LEG_JOINTS,
+    derive_upper_body_g1_xml,
+    find_default_g1_mjcf,
+)
+from g1_scene_reconstructor.mujoco_runner import (
+    BeltDriveState,
+    MujocoSceneRunner,
+    RgbdRenderFrame,
+    run_mujoco_scene,
+)
 from g1_scene_reconstructor.obstacle_mesh import (
     ObstacleSurfaceMeshes,
     decompose_mesh_coacd,
@@ -48,6 +61,8 @@ from g1_scene_reconstructor.types import (
     FusedCloud,
     FusionConfig,
     IcpResult,
+    MujocoExportConfig,
+    MujocoExportResult,
     ObstacleCloud,
     ObstacleMeshConfig,
     RawCapture,
@@ -63,14 +78,20 @@ from g1_scene_reconstructor.types import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "BeltDriveState",
     "CameraIntrinsics",
     "ConveyorBeltBox",
     "ConveyorFitConfig",
+    "D435_CAMERA_NAME",
     "FloorConfig",
     "FloorModel",
     "FusedCloud",
     "FusionConfig",
     "IcpResult",
+    "LOWER_BODY_LEG_JOINTS",
+    "MujocoExportConfig",
+    "MujocoExportResult",
+    "MujocoSceneRunner",
     "ObstacleCloud",
     "ObstacleMeshConfig",
     "ObstacleSurfaceMeshes",
@@ -79,6 +100,7 @@ __all__ = [
     "ReconstructionConfig",
     "ReconstructionResult",
     "RgbdFrame",
+    "RgbdRenderFrame",
     "RoiBounds",
     "SceneMeta",
     "SelfFilterConfig",
@@ -92,7 +114,10 @@ __all__ = [
     "compute_g1_link_transforms",
     "compute_self_exclusion_mask",
     "decompose_mesh_coacd",
+    "derive_upper_body_g1_xml",
+    "export_mujoco_scene",
     "filter_g1_self_returns",
+    "find_default_g1_mjcf",
     "fit_conveyor_belt",
     "fit_floor_and_ground_pelvis",
     "fuse_sensors",
@@ -103,6 +128,7 @@ __all__ = [
     "reconstruct_scene",
     "reconstruct_static_obstacles",
     "run_bounded_point_to_plane_icp",
+    "run_mujoco_scene",
     "save_obstacle_collision_hulls",
     "save_obstacle_visual_obj",
     "save_point_cloud_ply",
