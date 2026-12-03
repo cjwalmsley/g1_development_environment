@@ -11,6 +11,7 @@ from scipy.spatial.transform import Rotation
 import yaml
 
 from g1_scene_reconstructor.kinematics import BUILTIN_G1_JOINTS, UrdfJointSpec
+from g1_scene_reconstructor.types import ConveyorBeltBox
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_URDF_PATH = (
@@ -36,6 +37,43 @@ class SyntheticGroundTruth:
     crossbar_points_world: Optional[np.ndarray] = None
     side_rail_points_world: Optional[np.ndarray] = None
     cabinet_points_world: Optional[np.ndarray] = None
+
+
+@dataclass
+class SyntheticBeltSpec:
+    """Ground-truth conveyor belt pose and dimensions for synthetic fixtures."""
+
+    center_world: np.ndarray
+    length: float
+    width: float
+    top_z: float
+    rotation: np.ndarray
+    thickness: float = 0.05
+
+    def to_conveyor_belt_box(self, inlier_count: int = 100) -> ConveyorBeltBox:
+        """Build a ConveyorBeltBox matching this synthetic belt specification."""
+        t_world_belt = np.eye(4, dtype=np.float64)
+        t_world_belt[:3, :3] = self.rotation
+        t_world_belt[:3, 3] = np.array(
+            [
+                float(self.center_world[0]),
+                float(self.center_world[1]),
+                float(self.top_z) - 0.5 * float(self.thickness),
+            ],
+            dtype=np.float64,
+        )
+        return ConveyorBeltBox(
+            T_world_belt=t_world_belt,
+            size_xyz=(float(self.length), float(self.width), float(self.thickness)),
+            top_z_world=float(self.top_z),
+            belt_travel_axis=[
+                float(self.rotation[0, 0]),
+                float(self.rotation[1, 0]),
+                0.0,
+            ],
+            belt_speed_mps=0.10,
+            inlier_count=int(inlier_count),
+        )
 
 
 def _sample_box_surface(
@@ -67,15 +105,17 @@ def _sample_box_surface(
 
 
 def build_volumetric_conveyor_obstacles(
+    belt: SyntheticBeltSpec,
     *,
-    belt_center_world: np.ndarray,
-    belt_length: float,
-    belt_width: float,
-    belt_top_z: float,
-    r_belt: np.ndarray,
     cabinet_center: Tuple[float, float, float] = (1.55, -0.75, 0.48),
 ) -> Dict[str, np.ndarray]:
     """Generate volumetric 3D frame, rails, gantry, crossbar, and cabinet points."""
+    r_belt = belt.rotation
+    belt_center_world = belt.center_world
+    belt_length = belt.length
+    belt_width = belt.width
+    belt_top_z = belt.top_z
+
     rail_y = 0.5 * belt_width + 0.04
     rails_local = np.vstack(
         [
@@ -341,13 +381,14 @@ def create_synthetic_raw_capture(
     cabinet_pts_world: Optional[np.ndarray] = None
 
     if include_obstacles and volumetric_obstacles:
-        vol_parts = build_volumetric_conveyor_obstacles(
-            belt_center_world=belt_center_world,
-            belt_length=belt_length,
-            belt_width=belt_width,
-            belt_top_z=belt_top_z,
-            r_belt=r_belt,
+        belt_spec = SyntheticBeltSpec(
+            center_world=belt_center_world,
+            length=belt_length,
+            width=belt_width,
+            top_z=belt_top_z,
+            rotation=r_belt,
         )
+        vol_parts = build_volumetric_conveyor_obstacles(belt_spec)
         rail_pts_world = vol_parts["rails"]
         crossbar_pts_world = vol_parts["crossbar"]
         cabinet_pts_world = vol_parts["cabinet"]

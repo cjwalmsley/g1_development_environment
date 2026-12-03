@@ -10,6 +10,7 @@ from g1_scene_reconstructor.floor_grounding import fit_floor_and_ground_pelvis
 from g1_scene_reconstructor.fusion import fuse_sensors
 from g1_scene_reconstructor.geometry import transform_points
 from g1_scene_reconstructor.io import (
+    cleanup_obstacle_mesh_outputs,
     load_raw_capture,
     save_point_cloud_ply,
     save_scene_meta,
@@ -82,6 +83,7 @@ def reconstruct_scene(
             config=cfg.obstacles,
         )
     else:
+        cleanup_obstacle_mesh_outputs(out_dir)
         obstacle_meshes = StaticObstacleMeshResult.empty()
 
     vis_rel: Optional[str] = (

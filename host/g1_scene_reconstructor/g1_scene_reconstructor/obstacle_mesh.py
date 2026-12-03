@@ -1,5 +1,6 @@
 """Static obstacle primitive subtraction, surface meshing, and CoACD."""
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -7,15 +8,37 @@ import coacd
 import numpy as np
 import open3d as o3d
 from scipy import ndimage
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, QhullError, cKDTree
 import trimesh
 
+from g1_scene_reconstructor.io import (
+    OBSTACLE_COLLISION_REL_DIR,
+    OBSTACLE_VISUAL_REL_PATH,
+    cleanup_obstacle_mesh_outputs,
+    save_obstacle_collision_hulls,
+    save_obstacle_visual_obj,
+)
 from g1_scene_reconstructor.types import (
     ConveyorBeltBox,
     ObstacleCloud,
     ObstacleMeshConfig,
     StaticObstacleMeshResult,
 )
+
+
+@dataclass
+class ObstacleSurfaceMeshes:
+    """In-memory reconstructed visual and per-cluster watertight surface meshes."""
+
+    visual_mesh: Optional[o3d.geometry.TriangleMesh]
+    cluster_meshes: List[o3d.geometry.TriangleMesh]
+    raw_triangle_count: int
+
+    @classmethod
+    def empty(cls) -> "ObstacleSurfaceMeshes":
+        """Construct an empty ObstacleSurfaceMeshes result."""
+        return cls(visual_mesh=None, cluster_meshes=[], raw_triangle_count=0)
+
 
 _VOXEL_FACE_DEFS: Tuple[
     Tuple[Tuple[int, int, int], Tuple[Tuple[int, int, int], ...]], ...
@@ -61,18 +84,14 @@ def subtract_fitted_primitives(
     cols = _normalize_colors(colors, len(pts))
 
     floor_mask = pts[:, 2] <= float(floor_z) + float(cfg.floor_margin_m)
-
-    t_wb = np.asarray(conveyor_belt.T_world_belt, dtype=np.float64)
-    local_pts = (pts - t_wb[:3, 3]) @ t_wb[:3, :3]
-    sx, sy, sz = conveyor_belt.size_xyz
-    belt_mask = (
-        (np.abs(local_pts[:, 0]) <= 0.5 * float(sx) + float(cfg.belt_xy_margin_m))
-        & (np.abs(local_pts[:, 1]) <= 0.5 * float(sy) + float(cfg.belt_xy_margin_m))
-        & (local_pts[:, 2] >= -0.5 * float(sz) - float(cfg.belt_z_bottom_margin_m))
-        & (local_pts[:, 2] <= 0.5 * float(sz) + float(cfg.belt_z_top_margin_m))
+    belt_mask = conveyor_belt.contains_points(
+        pts,
+        xy_margin_m=float(cfg.belt_xy_margin_m),
+        z_bottom_margin_m=float(cfg.belt_z_bottom_margin_m),
+        z_top_margin_m=float(cfg.belt_z_top_margin_m),
     )
 
-    if cfg.max_range_m is not None:
+    if cfg.max_range_m is not None and float(cfg.max_range_m) > 0.0:
         range_xy = np.hypot(pts[:, 0], pts[:, 1])
         out_of_range_mask = range_xy > float(cfg.max_range_m)
     else:
@@ -184,12 +203,12 @@ def _build_cluster_voxel_surface_mesh(
     return mesh
 
 
-def _clean_decimated_mesh(
+def _finalize_visual_mesh(
     mesh: o3d.geometry.TriangleMesh,
     fallback_points: np.ndarray,
     fallback_colors: np.ndarray,
 ) -> o3d.geometry.TriangleMesh:
-    """Clean decimated triangle mesh and ensure valid vertex colors and normals."""
+    """Clean visual triangle mesh and ensure valid vertex colors and normals."""
     _cleanup_triangle_mesh(mesh)
 
     verts = np.asarray(mesh.vertices, dtype=np.float64)
@@ -209,12 +228,12 @@ def reconstruct_obstacle_surface_meshes(
     points_world: np.ndarray,
     colors: Optional[np.ndarray],
     config: Optional[ObstacleMeshConfig] = None,
-) -> Tuple[Optional[o3d.geometry.TriangleMesh], List[o3d.geometry.TriangleMesh], int]:
+) -> ObstacleSurfaceMeshes:
     """Cluster obstacle points, build watertight meshes, and decimate visual mesh."""
     cfg = config or ObstacleMeshConfig()
     pts = np.asarray(points_world, dtype=np.float64)
     if len(pts) < int(cfg.dbscan_min_points):
-        return None, [], 0
+        return ObstacleSurfaceMeshes.empty()
 
     cols = _normalize_colors(colors, len(pts))
 
@@ -230,7 +249,7 @@ def reconstruct_obstacle_surface_meshes(
     )
     unique_labels = [int(lbl) for lbl in np.unique(labels) if lbl >= 0]
     if not unique_labels:
-        return None, [], 0
+        return ObstacleSurfaceMeshes.empty()
 
     # Deterministic ordering: largest cluster first, then rounded centroid.
     cluster_entries: List[Tuple[int, Tuple[float, float, float], np.ndarray]] = []
@@ -260,7 +279,7 @@ def reconstruct_obstacle_surface_meshes(
 
     raw_tris = int(len(combined_visual.triangles))
     if raw_tris == 0 or not cluster_meshes:
-        return None, [], 0
+        return ObstacleSurfaceMeshes.empty()
 
     if raw_tris > int(cfg.visual_min_triangles):
         target_tris = min(
@@ -274,12 +293,53 @@ def reconstruct_obstacle_surface_meshes(
             decimated = combined_visual.simplify_quadric_decimation(
                 target_number_of_triangles=target_tris
             )
-            decimated = _clean_decimated_mesh(decimated, pts, cols)
+            decimated = _finalize_visual_mesh(decimated, pts, cols)
             if len(decimated.triangles) > 0:
-                return decimated, cluster_meshes, raw_tris
+                return ObstacleSurfaceMeshes(
+                    visual_mesh=decimated,
+                    cluster_meshes=cluster_meshes,
+                    raw_triangle_count=raw_tris,
+                )
 
-    combined_visual = _clean_decimated_mesh(combined_visual, pts, cols)
-    return combined_visual, cluster_meshes, raw_tris
+    combined_visual = _finalize_visual_mesh(combined_visual, pts, cols)
+    return ObstacleSurfaceMeshes(
+        visual_mesh=combined_visual,
+        cluster_meshes=cluster_meshes,
+        raw_triangle_count=raw_tris,
+    )
+
+
+def _build_convex_hull_trimesh(vertices: np.ndarray) -> Optional[trimesh.Trimesh]:
+    """Build an outward-oriented convex Trimesh via SciPy ConvexHull, or None."""
+    pts = np.asarray(vertices, dtype=np.float64)
+    if len(pts) < 4:
+        return None
+    try:
+        hull = ConvexHull(pts)
+    except (QhullError, ValueError):
+        return None
+
+    vid = np.sort(hull.vertices)
+    remap = np.zeros(len(hull.points), dtype=np.int64)
+    remap[vid] = np.arange(len(vid), dtype=np.int64)
+    hull_verts = np.asarray(hull.points[vid], dtype=np.float64)
+    hull_faces = np.asarray(remap[hull.simplices], dtype=np.int64)
+
+    v0 = hull_verts[hull_faces[:, 0]]
+    v1 = hull_verts[hull_faces[:, 1]]
+    v2 = hull_verts[hull_faces[:, 2]]
+    cross = np.cross(v1 - v0, v2 - v0)
+    valid = np.linalg.norm(cross, axis=1) > 1e-12
+    hull_faces = hull_faces[valid]
+    cross = cross[valid]
+    normals = np.asarray(hull.equations[valid, :3], dtype=np.float64)
+
+    if len(hull_verts) < 4 or len(hull_faces) < 4:
+        return None
+
+    backwards = np.einsum("ij,ij->i", cross, normals) < 0.0
+    hull_faces[backwards] = hull_faces[backwards][:, [0, 2, 1]]
+    return trimesh.Trimesh(vertices=hull_verts, faces=hull_faces, process=True)
 
 
 def decompose_mesh_coacd(
@@ -322,45 +382,23 @@ def decompose_mesh_coacd(
             continue
         tm = trimesh.Trimesh(vertices=pv, faces=pf, process=True)
         if not tm.is_convex or not tm.is_watertight:
-            tm = tm.convex_hull
+            repaired = _build_convex_hull_trimesh(
+                np.asarray(tm.vertices, dtype=np.float64)
+            )
+            if repaired is None:
+                continue
+            tm = repaired
+        if len(tm.vertices) < 4 or len(tm.faces) < 4:
+            continue
         if float(tm.volume) < 0.0:
             tm.invert()
         if (
-            len(tm.vertices) >= 4
-            and len(tm.faces) >= 4
-            and tm.is_convex
+            tm.is_convex
             and tm.is_watertight
             and float(tm.volume) > float(cfg.min_hull_volume_m3)
         ):
             hulls.append(tm)
     return hulls
-
-
-def _cleanup_existing_obstacle_outputs(visual_path: Path, collision_dir: Path) -> None:
-    """Remove stale obstacle visual and collision files before writing new ones."""
-    if visual_path.is_file():
-        visual_path.unlink()
-    if collision_dir.is_dir():
-        for stale in collision_dir.glob("static_obstacle_hull_*"):
-            if stale.is_file():
-                stale.unlink()
-
-
-def _write_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path) -> None:
-    """Write colored visual OBJ without triggering Open3D triangle-normal warnings."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    export_mesh = o3d.geometry.TriangleMesh(mesh)
-    export_mesh.triangle_normals = o3d.utility.Vector3dVector([])
-    if len(export_mesh.vertices) > 0 and not export_mesh.has_vertex_normals():
-        export_mesh.compute_vertex_normals()
-    o3d.io.write_triangle_mesh(
-        path,
-        export_mesh,
-        write_ascii=True,
-        write_vertex_normals=True,
-        write_vertex_colors=True,
-        write_triangle_uvs=False,
-    )
 
 
 def reconstruct_static_obstacles(
@@ -375,9 +413,9 @@ def reconstruct_static_obstacles(
     """Subtract primitives, mesh remaining obstacles, and export CoACD hulls."""
     cfg = config or ObstacleMeshConfig()
     out_dir = Path(output_dir)
-    visual_path = out_dir / "meshes" / "static_obstacles_visual.obj"
-    collision_dir = out_dir / "meshes" / "collision"
-    _cleanup_existing_obstacle_outputs(visual_path, collision_dir)
+    visual_path = out_dir / OBSTACLE_VISUAL_REL_PATH
+    collision_dir = out_dir / OBSTACLE_COLLISION_REL_DIR
+    cleanup_obstacle_mesh_outputs(out_dir)
 
     obstacle_cloud = subtract_fitted_primitives(
         points_world,
@@ -386,40 +424,33 @@ def reconstruct_static_obstacles(
         floor_z=floor_z,
         config=cfg,
     )
-    visual_mesh, cluster_meshes, raw_tris = reconstruct_obstacle_surface_meshes(
+    surface_meshes = reconstruct_obstacle_surface_meshes(
         obstacle_cloud.points_world,
         obstacle_cloud.colors,
         config=cfg,
     )
-    if visual_mesh is None or not cluster_meshes:
+    if surface_meshes.visual_mesh is None or not surface_meshes.cluster_meshes:
         return StaticObstacleMeshResult.empty(obstacle_cloud)
 
-    _write_visual_obj(visual_mesh, visual_path)
+    saved_visual_path = save_obstacle_visual_obj(
+        surface_meshes.visual_mesh, visual_path
+    )
 
     all_hulls: List[trimesh.Trimesh] = []
-    for cluster_mesh in cluster_meshes:
+    for cluster_mesh in surface_meshes.cluster_meshes:
         all_hulls.extend(decompose_mesh_coacd(cluster_mesh, config=cfg))
 
-    collision_obj_paths: List[Path] = []
-    collision_stl_paths: List[Path] = []
-    if all_hulls:
-        collision_dir.mkdir(parents=True, exist_ok=True)
-        for idx, hull in enumerate(all_hulls):
-            stem = f"static_obstacle_hull_{idx:03d}"
-            obj_path = collision_dir / f"{stem}.obj"
-            stl_path = collision_dir / f"{stem}.stl"
-            hull.export(str(obj_path))
-            hull.export(str(stl_path))
-            collision_obj_paths.append(obj_path)
-            collision_stl_paths.append(stl_path)
+    collision_obj_paths, collision_stl_paths = save_obstacle_collision_hulls(
+        all_hulls, collision_dir
+    )
 
     return StaticObstacleMeshResult(
         obstacle_cloud=obstacle_cloud,
-        visual_mesh_path=visual_path,
+        visual_mesh_path=saved_visual_path,
         collision_obj_paths=collision_obj_paths,
         collision_stl_paths=collision_stl_paths,
-        cluster_count=len(cluster_meshes),
-        raw_visual_triangle_count=raw_tris,
-        visual_triangle_count=int(len(visual_mesh.triangles)),
+        cluster_count=len(surface_meshes.cluster_meshes),
+        raw_visual_triangle_count=surface_meshes.raw_triangle_count,
+        visual_triangle_count=int(len(surface_meshes.visual_mesh.triangles)),
         collision_hull_count=len(all_hulls),
     )

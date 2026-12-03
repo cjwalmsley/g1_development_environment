@@ -9,6 +9,7 @@ from g1_scene_reconstructor.preview import preview_scene
 from g1_scene_reconstructor.types import (
     ConveyorFitConfig,
     FusionConfig,
+    ObstacleMeshConfig,
     ReconstructionConfig,
     RoiBounds,
     SelfFilterConfig,
@@ -18,6 +19,7 @@ from g1_scene_reconstructor.types import (
 def _build_reconstruct_parser() -> argparse.ArgumentParser:
     default_belt = ConveyorFitConfig()
     default_sf = SelfFilterConfig()
+    default_obs = ObstacleMeshConfig()
     parser = argparse.ArgumentParser(
         description=(
             "Reconstruct a ROS-free raw_capture bundle into a grounded world cloud, "
@@ -85,6 +87,16 @@ def _build_reconstruct_parser() -> argparse.ArgumentParser:
         help="Disable bounded point-to-plane ICP (D435i -> Mid-360)",
     )
     parser.add_argument(
+        "--obstacle-max-range",
+        type=float,
+        default=default_obs.max_range_m,
+        help=(
+            "Max XY distance in meters from pelvis for static obstacle meshing; "
+            "<= 0 disables range cropping "
+            f"(default: {default_obs.max_range_m})"
+        ),
+    )
+    parser.add_argument(
         "--preview",
         action="store_true",
         help="Open interactive Open3D alignment preview after reconstruction",
@@ -147,6 +159,12 @@ def reconstruct_scene_main(argv: Optional[Sequence[str]] = None) -> int:
         else RoiBounds()
     )
 
+    obstacle_max_range = (
+        float(args.obstacle_max_range)
+        if args.obstacle_max_range is not None and float(args.obstacle_max_range) > 0.0
+        else None
+    )
+
     config = ReconstructionConfig(
         workspace_roi=roi,
         self_filter=SelfFilterConfig(
@@ -158,6 +176,7 @@ def reconstruct_scene_main(argv: Optional[Sequence[str]] = None) -> int:
             belt_thickness_m=float(args.belt_thickness),
             default_belt_speed_mps=float(args.belt_speed),
         ),
+        obstacles=ObstacleMeshConfig(max_range_m=obstacle_max_range),
     )
 
     result = reconstruct_scene(
@@ -167,16 +186,8 @@ def reconstruct_scene_main(argv: Optional[Sequence[str]] = None) -> int:
         scene_name=args.scene_name,
     )
     belt = result.scene_meta.conveyor_belt
-    obs_tris = (
-        result.obstacle_meshes.visual_triangle_count
-        if result.obstacle_meshes is not None
-        else 0
-    )
-    obs_hulls = (
-        result.obstacle_meshes.collision_hull_count
-        if result.obstacle_meshes is not None
-        else 0
-    )
+    obs_tris = result.obstacle_meshes.visual_triangle_count
+    obs_hulls = result.obstacle_meshes.collision_hull_count
     print(
         f"Reconstructed scene '{result.scene_meta.scene_name}' -> "
         f"{result.scene_meta_path}\n"

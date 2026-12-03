@@ -9,8 +9,11 @@ from g1_scene_reconstructor.fusion import (
     transfer_rgb_to_lidar,
 )
 from g1_scene_reconstructor.io import (
+    cleanup_obstacle_mesh_outputs,
     load_raw_capture,
     load_scene_meta,
+    save_obstacle_collision_hulls,
+    save_obstacle_visual_obj,
     save_point_cloud_ply,
     save_scene_meta,
 )
@@ -19,6 +22,7 @@ from g1_scene_reconstructor.kinematics import (
     compute_g1_link_transforms,
 )
 from g1_scene_reconstructor.obstacle_mesh import (
+    ObstacleSurfaceMeshes,
     decompose_mesh_coacd,
     reconstruct_obstacle_surface_meshes,
     reconstruct_static_obstacles,
@@ -69,6 +73,7 @@ __all__ = [
     "IcpResult",
     "ObstacleCloud",
     "ObstacleMeshConfig",
+    "ObstacleSurfaceMeshes",
     "PreviewGeometries",
     "RawCapture",
     "ReconstructionConfig",
@@ -82,6 +87,7 @@ __all__ = [
     "backproject_rgbd_frame",
     "build_g1_exclusion_volumes",
     "build_preview_geometries",
+    "cleanup_obstacle_mesh_outputs",
     "compute_ankle_sole_points_pelvis",
     "compute_g1_link_transforms",
     "compute_self_exclusion_mask",
@@ -97,6 +103,8 @@ __all__ = [
     "reconstruct_scene",
     "reconstruct_static_obstacles",
     "run_bounded_point_to_plane_icp",
+    "save_obstacle_collision_hulls",
+    "save_obstacle_visual_obj",
     "save_point_cloud_ply",
     "save_scene_meta",
     "subtract_fitted_primitives",

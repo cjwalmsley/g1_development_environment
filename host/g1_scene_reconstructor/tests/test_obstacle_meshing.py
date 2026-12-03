@@ -1,8 +1,11 @@
 """End-to-end host tests for static obstacle meshing and CoACD decomposition."""
 
+from dataclasses import dataclass
 import math
 from pathlib import Path
+from typing import Dict, Optional
 
+import coacd
 import mujoco
 import numpy as np
 import open3d as o3d
@@ -10,31 +13,86 @@ from scipy.spatial import ConvexHull, cKDTree
 from scipy.spatial.transform import Rotation
 import trimesh
 
-from tests.fixtures import build_volumetric_conveyor_obstacles
+from tests.fixtures import (
+    SyntheticBeltSpec,
+    build_volumetric_conveyor_obstacles,
+    create_synthetic_raw_capture,
+)
 
 
-def _make_belt_box(
-    belt_center: np.ndarray,
-    belt_length: float,
-    belt_width: float,
-    belt_top_z: float,
-    r_belt: np.ndarray,
-    inlier_count: int = 100,
-):
-    from g1_scene_reconstructor.types import ConveyorBeltBox
+@dataclass
+class _SyntheticObstacleScene:
+    """Shared synthetic point cloud, colors, and belt fixture for obstacle tests."""
 
-    t_world_belt = np.eye(4, dtype=np.float64)
-    t_world_belt[:3, :3] = r_belt
-    t_world_belt[:3, 3] = np.array(
-        [belt_center[0], belt_center[1], belt_top_z - 0.025], dtype=np.float64
+    all_pts: np.ndarray
+    all_cols: np.ndarray
+    floor_pts: np.ndarray
+    belt_pts: np.ndarray
+    vol: Dict[str, np.ndarray]
+    belt_box: object
+    far_pts: np.ndarray
+
+
+def _build_synthetic_obstacle_scene(
+    *,
+    floor_z: float = 0.0,
+    belt_grid_nx: int = 40,
+    belt_grid_ny: int = 20,
+    far_pts: Optional[np.ndarray] = None,
+) -> _SyntheticObstacleScene:
+    """Build synthetic obstacle scene with floor, belt, and volumetric parts."""
+    belt_spec = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.20,
+        width=0.45,
+        top_z=0.82,
+        rotation=Rotation.from_euler("z", math.radians(78.0)).as_matrix(),
     )
-    return ConveyorBeltBox(
-        T_world_belt=t_world_belt,
-        size_xyz=(belt_length, belt_width, 0.05),
-        top_z_world=belt_top_z,
-        belt_travel_axis=[float(r_belt[0, 0]), float(r_belt[1, 0]), 0.0],
-        belt_speed_mps=0.10,
-        inlier_count=inlier_count,
+
+    fx, fy = np.meshgrid(np.linspace(-0.8, 1.8, 25), np.linspace(-1.0, 1.0, 20))
+    floor_pts = np.column_stack(
+        [fx.ravel(), fy.ravel(), np.full(fx.size, floor_z)]
+    ).astype(np.float32)
+    floor_cols = np.tile(np.array([0.5, 0.5, 0.5]), (len(floor_pts), 1))
+
+    bx, by = np.meshgrid(
+        np.linspace(-belt_spec.length / 2.0, belt_spec.length / 2.0, belt_grid_nx),
+        np.linspace(-belt_spec.width / 2.0, belt_spec.width / 2.0, belt_grid_ny),
+    )
+    belt_pts = (
+        np.column_stack([bx.ravel(), by.ravel(), np.zeros(bx.size)])
+        @ belt_spec.rotation.T
+        + belt_spec.center_world
+    ).astype(np.float32)
+    belt_cols = np.tile(np.array([0.1, 0.5, 0.9]), (len(belt_pts), 1))
+
+    vol = build_volumetric_conveyor_obstacles(belt_spec)
+    vol_colors = {
+        "rails": np.array([0.25, 0.25, 0.30]),
+        "legs": np.array([0.45, 0.45, 0.45]),
+        "posts": np.array([0.45, 0.45, 0.45]),
+        "crossbar": np.array([0.85, 0.15, 0.15]),
+        "cabinet": np.array([0.20, 0.75, 0.30]),
+    }
+
+    pt_parts = [floor_pts, belt_pts] + [vol[k] for k in vol_colors]
+    col_parts = [floor_cols, belt_cols] + [
+        np.tile(rgb, (len(vol[k]), 1)) for k, rgb in vol_colors.items()
+    ]
+
+    extra_far = far_pts if far_pts is not None else np.empty((0, 3), dtype=np.float32)
+    if len(extra_far) > 0:
+        pt_parts.append(extra_far)
+        col_parts.append(np.tile(np.array([0.4, 0.5, 0.6]), (len(extra_far), 1)))
+
+    return _SyntheticObstacleScene(
+        all_pts=np.vstack(pt_parts),
+        all_cols=np.vstack(col_parts),
+        floor_pts=floor_pts,
+        belt_pts=belt_pts,
+        vol=vol,
+        belt_box=belt_spec.to_conveyor_belt_box(inlier_count=len(belt_pts)),
+        far_pts=extra_far,
     )
 
 
@@ -75,74 +133,108 @@ def test_subtract_fitted_primitives_separates_floor_and_belt_from_obstacles():
     from g1_scene_reconstructor.obstacle_mesh import subtract_fitted_primitives
     from g1_scene_reconstructor.types import ObstacleMeshConfig
 
-    belt_center = np.array([0.65, 0.05, 0.82], dtype=np.float64)
-    belt_length, belt_width, belt_top_z = 1.20, 0.45, 0.82
-    r_belt = Rotation.from_euler("z", math.radians(78.0)).as_matrix()
-
-    fx, fy = np.meshgrid(np.linspace(-0.8, 1.8, 25), np.linspace(-1.0, 1.0, 20))
-    floor_pts = np.column_stack(
-        [fx.ravel(), fy.ravel(), np.full(fx.size, 0.002)]
-    ).astype(np.float32)
-
-    bx, by = np.meshgrid(
-        np.linspace(-belt_length / 2.0, belt_length / 2.0, 30),
-        np.linspace(-belt_width / 2.0, belt_width / 2.0, 16),
-    )
-    belt_local = np.column_stack([bx.ravel(), by.ravel(), np.zeros(bx.size)])
-    belt_pts = (belt_local @ r_belt.T + belt_center).astype(np.float32)
-
-    vol = build_volumetric_conveyor_obstacles(
-        belt_center_world=belt_center,
-        belt_length=belt_length,
-        belt_width=belt_width,
-        belt_top_z=belt_top_z,
-        r_belt=r_belt,
-    )
     far_pts = np.array([[6.0, 0.0, 0.9], [0.0, -5.5, 1.0]], dtype=np.float32)
-
-    all_pts = np.vstack(
-        [
-            floor_pts,
-            belt_pts,
-            vol["rails"],
-            vol["legs"],
-            vol["posts"],
-            vol["crossbar"],
-            vol["cabinet"],
-            far_pts,
-        ]
-    )
-    all_cols = np.tile(np.array([0.4, 0.5, 0.6], dtype=np.float64), (len(all_pts), 1))
-    belt_box = _make_belt_box(
-        belt_center, belt_length, belt_width, belt_top_z, r_belt, len(belt_pts)
+    scene = _build_synthetic_obstacle_scene(
+        floor_z=0.002,
+        belt_grid_nx=30,
+        belt_grid_ny=16,
+        far_pts=far_pts,
     )
 
     obs = subtract_fitted_primitives(
-        all_pts, all_cols, belt_box, floor_z=0.0, config=ObstacleMeshConfig()
+        scene.all_pts,
+        scene.all_cols,
+        scene.belt_box,
+        floor_z=0.0,
+        config=ObstacleMeshConfig(),
     )
 
-    assert obs.removed_floor_count == len(floor_pts)
-    assert obs.removed_belt_count == len(belt_pts)
+    assert obs.removed_floor_count == len(scene.floor_pts)
+    assert obs.removed_belt_count == len(scene.belt_pts)
     assert obs.removed_out_of_range_count == len(far_pts)
-    assert len(obs.points_world) == (
-        len(vol["rails"])
-        + len(vol["legs"])
-        + len(vol["posts"])
-        + len(vol["crossbar"])
-        + len(vol["cabinet"])
-    )
+    assert len(obs.points_world) == sum(len(pts) for pts in scene.vol.values())
     assert len(obs.colors) == len(obs.points_world)
 
     tree = cKDTree(obs.points_world)
-    for key in ("rails", "legs", "posts", "crossbar", "cabinet"):
-        dists, _ = tree.query(vol[key])
+    for pts in scene.vol.values():
+        dists, _ = tree.query(pts)
         assert np.all(dists < 1e-5)
 
     # No floor or belt points remain.
-    floor_dists, _ = tree.query(floor_pts)
+    floor_dists, _ = tree.query(scene.floor_pts)
     assert np.all(floor_dists > 0.02)
-    belt_dists, _ = tree.query(belt_pts)
+    belt_dists, _ = tree.query(scene.belt_pts)
     assert np.all(belt_dists > 0.02)
+
+
+def test_obstacle_max_range_zero_disables_cutoff(tmp_path: Path):
+    """Setting max_range_m <= 0 or None retains far obstacles both in API and CLI."""
+    from g1_scene_reconstructor.cli import reconstruct_scene_main
+    from g1_scene_reconstructor.io import load_scene_meta
+    from g1_scene_reconstructor.obstacle_mesh import subtract_fitted_primitives
+    from g1_scene_reconstructor.types import ObstacleMeshConfig
+
+    far_pts = np.array([[6.0, 0.0, 0.9], [0.0, -5.5, 1.0]], dtype=np.float32)
+    scene = _build_synthetic_obstacle_scene(far_pts=far_pts)
+
+    for disabled_range in (0.0, -1.0, None):
+        obs = subtract_fitted_primitives(
+            scene.all_pts,
+            scene.all_cols,
+            scene.belt_box,
+            floor_z=0.0,
+            config=ObstacleMeshConfig(max_range_m=disabled_range),
+        )
+        assert obs.removed_out_of_range_count == 0
+        tree = cKDTree(obs.points_world)
+        far_dists, _ = tree.query(far_pts)
+        assert np.all(far_dists < 1e-5)
+
+    capture_dir, _ = create_synthetic_raw_capture(
+        tmp_path / "raw_cli_range",
+        include_obstacles=True,
+        volumetric_obstacles=True,
+    )
+    scene_dir = tmp_path / "scene_cli_range"
+    rc = reconstruct_scene_main(
+        [
+            "--capture",
+            str(capture_dir),
+            "--output",
+            str(scene_dir),
+            "--no-icp",
+            "--obstacle-max-range",
+            "0",
+        ]
+    )
+    assert rc == 0
+    meta = load_scene_meta(scene_dir / "scene_meta.yaml")
+    assert int(meta.diagnostics["removed_out_of_range_point_count"]) == 0
+
+
+def test_reconstruct_obstacle_surface_meshes_returns_typed_dataclass():
+    """reconstruct_obstacle_surface_meshes returns ObstacleSurfaceMeshes (and empty)."""
+    from g1_scene_reconstructor.obstacle_mesh import (
+        ObstacleSurfaceMeshes,
+        reconstruct_obstacle_surface_meshes,
+        subtract_fitted_primitives,
+    )
+
+    empty = reconstruct_obstacle_surface_meshes(
+        np.empty((0, 3), dtype=np.float32), None
+    )
+    assert isinstance(empty, ObstacleSurfaceMeshes)
+    assert empty.visual_mesh is None
+    assert empty.cluster_meshes == []
+    assert empty.raw_triangle_count == 0
+
+    scene = _build_synthetic_obstacle_scene()
+    obs = subtract_fitted_primitives(scene.all_pts, scene.all_cols, scene.belt_box)
+    meshes = reconstruct_obstacle_surface_meshes(obs.points_world, obs.colors)
+    assert isinstance(meshes, ObstacleSurfaceMeshes)
+    assert meshes.visual_mesh is not None
+    assert len(meshes.cluster_meshes) >= 2
+    assert meshes.raw_triangle_count > 0
 
 
 def test_reconstruct_static_obstacles_emits_colored_visual_and_coacd_hulls(
@@ -152,70 +244,12 @@ def test_reconstruct_static_obstacles_emits_colored_visual_and_coacd_hulls(
     from g1_scene_reconstructor.obstacle_mesh import reconstruct_static_obstacles
     from g1_scene_reconstructor.types import ObstacleMeshConfig
 
-    belt_center = np.array([0.65, 0.05, 0.82], dtype=np.float64)
-    belt_length, belt_width, belt_top_z = 1.20, 0.45, 0.82
-    r_belt = Rotation.from_euler("z", math.radians(78.0)).as_matrix()
-
-    fx, fy = np.meshgrid(np.linspace(-0.8, 1.8, 25), np.linspace(-1.0, 1.0, 20))
-    floor_pts = np.column_stack([fx.ravel(), fy.ravel(), np.zeros(fx.size)]).astype(
-        np.float32
-    )
-    floor_cols = np.tile(np.array([0.5, 0.5, 0.5]), (len(floor_pts), 1))
-
-    bx, by = np.meshgrid(
-        np.linspace(-belt_length / 2.0, belt_length / 2.0, 40),
-        np.linspace(-belt_width / 2.0, belt_width / 2.0, 20),
-    )
-    belt_pts = (
-        np.column_stack([bx.ravel(), by.ravel(), np.zeros(bx.size)]) @ r_belt.T
-        + belt_center
-    ).astype(np.float32)
-    belt_cols = np.tile(np.array([0.1, 0.5, 0.9]), (len(belt_pts), 1))
-
-    vol = build_volumetric_conveyor_obstacles(
-        belt_center_world=belt_center,
-        belt_length=belt_length,
-        belt_width=belt_width,
-        belt_top_z=belt_top_z,
-        r_belt=r_belt,
-    )
-    rail_cols = np.tile(np.array([0.25, 0.25, 0.30]), (len(vol["rails"]), 1))
-    leg_cols = np.tile(np.array([0.45, 0.45, 0.45]), (len(vol["legs"]), 1))
-    post_cols = np.tile(np.array([0.45, 0.45, 0.45]), (len(vol["posts"]), 1))
-    crossbar_cols = np.tile(np.array([0.85, 0.15, 0.15]), (len(vol["crossbar"]), 1))
-    cabinet_cols = np.tile(np.array([0.20, 0.75, 0.30]), (len(vol["cabinet"]), 1))
-
-    all_pts = np.vstack(
-        [
-            floor_pts,
-            belt_pts,
-            vol["rails"],
-            vol["legs"],
-            vol["posts"],
-            vol["crossbar"],
-            vol["cabinet"],
-        ]
-    )
-    all_cols = np.vstack(
-        [
-            floor_cols,
-            belt_cols,
-            rail_cols,
-            leg_cols,
-            post_cols,
-            crossbar_cols,
-            cabinet_cols,
-        ]
-    )
-    belt_box = _make_belt_box(
-        belt_center, belt_length, belt_width, belt_top_z, r_belt, len(belt_pts)
-    )
-
+    scene = _build_synthetic_obstacle_scene()
     out_dir = tmp_path / "scene_obs"
     result = reconstruct_static_obstacles(
-        all_pts,
-        all_cols,
-        belt_box,
+        scene.all_pts,
+        scene.all_cols,
+        scene.belt_box,
         out_dir,
         floor_z=0.0,
         config=ObstacleMeshConfig(),
@@ -237,19 +271,15 @@ def test_reconstruct_static_obstacles_emits_colored_visual_and_coacd_hulls(
     assert np.all(np.isfinite(vis_verts))
 
     # Crossbar red vertex colors should be preserved in the exported visual OBJ.
-    crossbar_dists, crossbar_idx = cKDTree(vis_verts).query(vol["crossbar"])
+    crossbar_dists, crossbar_idx = cKDTree(vis_verts).query(scene.vol["crossbar"])
     assert float(np.median(crossbar_dists)) < 0.04
     assert float(np.max(crossbar_dists)) < 0.08
     mean_crossbar_col = np.mean(vis_cols[crossbar_idx], axis=0)
     assert mean_crossbar_col[0] > 0.65 and mean_crossbar_col[1] < 0.35
 
     # Visual mesh vertices must not intrude into the fitted belt interior.
-    v_local = (vis_verts - belt_box.T_world_belt[:3, 3]) @ belt_box.T_world_belt[:3, :3]
-    in_belt_interior = (
-        (np.abs(v_local[:, 0]) < 0.5 * belt_length - 0.02)
-        & (np.abs(v_local[:, 1]) < 0.5 * belt_width - 0.02)
-        & (v_local[:, 2] >= -0.025)
-        & (v_local[:, 2] <= 0.035)
+    in_belt_interior = scene.belt_box.contains_points(
+        vis_verts, xy_margin_m=-0.02, z_bottom_margin_m=0.0, z_top_margin_m=0.01
     )
     assert int(np.sum(in_belt_interior)) == 0
 
@@ -264,11 +294,13 @@ def test_reconstruct_static_obstacles_emits_colored_visual_and_coacd_hulls(
         assert tm_obj.is_watertight
         assert tm_obj.volume > 1e-7
 
-    hull_equations = _assert_no_hull_swallows_belt(result.collision_stl_paths, belt_box)
+    hull_equations = _assert_no_hull_swallows_belt(
+        result.collision_stl_paths, scene.belt_box
+    )
 
     # Every ground-truth obstacle member should be covered by the convex hulls.
-    for key in ("rails", "legs", "posts", "crossbar", "cabinet"):
-        pts_key = vol[key].astype(np.float64)
+    for pts_raw in scene.vol.values():
+        pts_key = pts_raw.astype(np.float64)
         min_outer_dist = np.full(len(pts_key), np.inf)
         for eq in hull_equations:
             halfspace_dist = np.max(pts_key @ eq[:, :3].T + eq[:, 3], axis=1)
@@ -295,13 +327,57 @@ def test_reconstruct_static_obstacles_emits_colored_visual_and_coacd_hulls(
     assert mj_model.nmesh == 1 + len(result.collision_stl_paths)
 
 
+def test_decompose_mesh_coacd_skips_degenerate_coplanar_part(monkeypatch):
+    """Degenerate coplanar parts skip cleanly while open 3D parts repair to hulls."""
+    from g1_scene_reconstructor.obstacle_mesh import decompose_mesh_coacd
+
+    box_o3d = o3d.geometry.TriangleMesh.create_box(width=0.2, height=0.2, depth=0.2)
+    box_tm = trimesh.creation.box(extents=(0.2, 0.2, 0.2))
+
+    # Planar quad (4 coplanar vertices at z=0, 4 faces) -> not watertight, QhullError.
+    planar_verts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.2, 0.0, 0.0],
+            [0.2, 0.2, 0.0],
+            [0.0, 0.2, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    planar_faces = np.array(
+        [[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]], dtype=np.int64
+    )
+    open_box_faces = np.asarray(box_tm.faces[:-1], dtype=np.int64)
+
+    monkeypatch.setattr(
+        coacd,
+        "run_coacd",
+        lambda *args, **kwargs: [
+            (planar_verts, planar_faces),
+            (np.asarray(box_tm.vertices), open_box_faces),
+            (np.asarray(box_tm.vertices), np.asarray(box_tm.faces)),
+        ],
+    )
+
+    hulls = decompose_mesh_coacd(box_o3d)
+    assert len(hulls) == 2
+    for hull in hulls:
+        assert hull.is_convex
+        assert hull.is_watertight
+        assert np.isclose(float(hull.volume), 0.2**3, rtol=1e-4)
+
+
 def test_reconstruct_static_obstacles_empty_and_cleans_stale_files(tmp_path: Path):
     """Empty obstacle cloud returns clean empty result and purges stale meshes."""
     from g1_scene_reconstructor.obstacle_mesh import reconstruct_static_obstacles
 
-    belt_center = np.array([0.65, 0.05, 0.82], dtype=np.float64)
-    r_belt = np.eye(3, dtype=np.float64)
-    belt_box = _make_belt_box(belt_center, 1.2, 0.45, 0.82, r_belt)
+    belt_box = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.2,
+        width=0.45,
+        top_z=0.82,
+        rotation=np.eye(3, dtype=np.float64),
+    ).to_conveyor_belt_box()
 
     out_dir = tmp_path / "scene_empty"
     stale_vis = out_dir / "meshes" / "static_obstacles_visual.obj"
@@ -324,10 +400,47 @@ def test_reconstruct_static_obstacles_empty_and_cleans_stale_files(tmp_path: Pat
     assert not stale_col.exists()
 
 
+def test_reconstruct_scene_disabled_obstacles_purges_stale_meshes(tmp_path: Path):
+    """Re-running reconstruct_scene with obstacles.enabled=False purges stale files."""
+    from g1_scene_reconstructor.io import load_scene_meta
+    from g1_scene_reconstructor.pipeline import reconstruct_scene
+    from g1_scene_reconstructor.types import ObstacleMeshConfig, ReconstructionConfig
+
+    capture_dir, _ = create_synthetic_raw_capture(
+        tmp_path / "raw_toggle",
+        include_obstacles=True,
+        volumetric_obstacles=True,
+    )
+    scene_dir = tmp_path / "scene_toggle"
+
+    res_on = reconstruct_scene(capture_dir, scene_dir, ReconstructionConfig())
+    assert res_on.obstacle_meshes.visual_mesh_path is not None
+    vis_path = res_on.obstacle_meshes.visual_mesh_path
+    col_paths = list(
+        res_on.obstacle_meshes.collision_obj_paths
+        + res_on.obstacle_meshes.collision_stl_paths
+    )
+    assert vis_path.is_file()
+    assert len(col_paths) >= 2 and all(p.is_file() for p in col_paths)
+
+    res_off = reconstruct_scene(
+        capture_dir,
+        scene_dir,
+        ReconstructionConfig(obstacles=ObstacleMeshConfig(enabled=False)),
+    )
+    assert res_off.obstacle_meshes.visual_mesh_path is None
+    assert res_off.obstacle_meshes.collision_hull_count == 0
+    assert not vis_path.exists()
+    assert all(not p.exists() for p in col_paths)
+
+    meta = load_scene_meta(scene_dir / "scene_meta.yaml")
+    assert meta.artifacts["static_obstacles_visual_mesh"] is None
+    assert meta.artifacts["static_obstacles_collision_meshes_obj"] == []
+    assert meta.artifacts["static_obstacles_collision_meshes_stl"] == []
+
+
 def test_reconstruct_scene_and_preview_include_static_obstacle_meshes(tmp_path: Path):
     """End-to-end reconstruct-scene records obstacle meshes and preview loads them."""
-    from tests.fixtures import create_synthetic_raw_capture
-
     from g1_scene_reconstructor.cli import (
         preview_scene_main,
         reconstruct_scene_main,

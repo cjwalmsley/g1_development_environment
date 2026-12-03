@@ -265,6 +265,35 @@ class ConveyorBeltBox:
     belt_speed_mps: float
     inlier_count: int
 
+    def world_to_local(self, points_world: np.ndarray) -> np.ndarray:
+        """Transform (N, 3) world-frame points into the belt's local frame."""
+        pts = np.asarray(points_world, dtype=np.float64)
+        if len(pts) == 0:
+            return np.empty((0, 3), dtype=np.float64)
+        t_wb = np.asarray(self.T_world_belt, dtype=np.float64)
+        return np.asarray((pts - t_wb[:3, 3]) @ t_wb[:3, :3], dtype=np.float64)
+
+    def contains_points(
+        self,
+        points_world: np.ndarray,
+        *,
+        xy_margin_m: float = 0.0,
+        z_bottom_margin_m: float = 0.0,
+        z_top_margin_m: float = 0.0,
+    ) -> np.ndarray:
+        """Return a boolean mask for world points inside the belt box (with margins)."""
+        local_pts = self.world_to_local(points_world)
+        if len(local_pts) == 0:
+            return np.zeros((0,), dtype=bool)
+        sx, sy, sz = self.size_xyz
+        mask = (
+            (np.abs(local_pts[:, 0]) <= 0.5 * float(sx) + float(xy_margin_m))
+            & (np.abs(local_pts[:, 1]) <= 0.5 * float(sy) + float(xy_margin_m))
+            & (local_pts[:, 2] >= -0.5 * float(sz) - float(z_bottom_margin_m))
+            & (local_pts[:, 2] <= 0.5 * float(sz) + float(z_top_margin_m))
+        )
+        return np.asarray(mask, dtype=bool)
+
     def to_dict(self) -> Dict[str, object]:
         """Serialize belt pose, dimensions, and editable motion parameters."""
         return {
@@ -472,4 +501,6 @@ class ReconstructionResult:
     floor_model: FloorModel
     fused_points_world: np.ndarray
     fused_colors: np.ndarray
-    obstacle_meshes: Optional[StaticObstacleMeshResult] = None
+    obstacle_meshes: StaticObstacleMeshResult = field(
+        default_factory=StaticObstacleMeshResult.empty
+    )
