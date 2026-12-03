@@ -15,10 +15,13 @@ from g1_scene_reconstructor.io import (
     save_scene_meta,
 )
 from g1_scene_reconstructor.kinematics import compute_g1_link_transforms
+from g1_scene_reconstructor.obstacle_mesh import reconstruct_static_obstacles
 from g1_scene_reconstructor.types import (
+    ObstacleCloud,
     ReconstructionConfig,
     ReconstructionResult,
     SceneMeta,
+    StaticObstacleMeshResult,
 )
 
 SCENE_META_SCHEMA_VERSION = 1
@@ -68,17 +71,66 @@ def reconstruct_scene(
     fused_cloud_path = save_point_cloud_ply(
         fused_pts_world, fused.fused_colors, out_dir / "fused_world.ply"
     )
+    floor_dict = floor_model.to_dict()
+    raw_floor_z = floor_dict.get("z_height", 0.0)
+    floor_z = float(raw_floor_z) if isinstance(raw_floor_z, (int, float)) else 0.0
+
+    if cfg.obstacles.enabled:
+        obstacle_meshes = reconstruct_static_obstacles(
+            fused_pts_world,
+            fused.fused_colors,
+            belt_box,
+            out_dir,
+            floor_z=floor_z,
+            config=cfg.obstacles,
+        )
+    else:
+        obstacle_meshes = StaticObstacleMeshResult(
+            obstacle_cloud=ObstacleCloud(
+                points_world=np.empty((0, 3), dtype=np.float32),
+                colors=np.empty((0, 3), dtype=np.float64),
+                removed_floor_count=0,
+                removed_belt_count=0,
+                removed_out_of_range_count=0,
+            ),
+            visual_mesh_path=None,
+            collision_obj_paths=[],
+            collision_stl_paths=[],
+            cluster_count=0,
+            raw_visual_triangle_count=0,
+            visual_triangle_count=0,
+            collision_hull_count=0,
+        )
+
+    vis_rel: Optional[str] = (
+        obstacle_meshes.visual_mesh_path.relative_to(out_dir).as_posix()
+        if obstacle_meshes.visual_mesh_path is not None
+        else None
+    )
+    col_obj_rels = [
+        path.relative_to(out_dir).as_posix()
+        for path in obstacle_meshes.collision_obj_paths
+    ]
+    col_stl_rels = [
+        path.relative_to(out_dir).as_posix()
+        for path in obstacle_meshes.collision_stl_paths
+    ]
 
     scene_meta = SceneMeta(
         schema_version=SCENE_META_SCHEMA_VERSION,
         scene_name=resolved_scene_name,
         T_world_pelvis=t_wp,
-        floor=floor_model.to_dict(),
+        floor=floor_dict,
         workspace_roi=cfg.workspace_roi,
         conveyor_belt=belt_box,
         standing_joints=dict(capture.positions_by_name),
         camera_intrinsics=capture.color_intrinsics,
-        artifacts={"fused_cloud": fused_cloud_path.name},
+        artifacts={
+            "fused_cloud": fused_cloud_path.name,
+            "static_obstacles_visual_mesh": vis_rel,
+            "static_obstacles_collision_meshes_obj": col_obj_rels,
+            "static_obstacles_collision_meshes_stl": col_stl_rels,
+        },
         items={},
         diagnostics={
             "removed_lidar_self_count": fused.removed_lidar_self_count,
@@ -90,6 +142,24 @@ def reconstruct_scene(
             "lidar_point_count": int(len(fused.lidar_points_pelvis)),
             "rgbd_point_count": int(len(fused.rgbd_points_pelvis)),
             "fused_point_count": int(len(fused_pts_world)),
+            "removed_floor_point_count": (
+                obstacle_meshes.obstacle_cloud.removed_floor_count
+            ),
+            "removed_belt_point_count": (
+                obstacle_meshes.obstacle_cloud.removed_belt_count
+            ),
+            "removed_out_of_range_point_count": (
+                obstacle_meshes.obstacle_cloud.removed_out_of_range_count
+            ),
+            "obstacle_point_count": int(
+                len(obstacle_meshes.obstacle_cloud.points_world)
+            ),
+            "obstacle_cluster_count": obstacle_meshes.cluster_count,
+            "obstacle_visual_raw_triangle_count": (
+                obstacle_meshes.raw_visual_triangle_count
+            ),
+            "obstacle_visual_triangle_count": obstacle_meshes.visual_triangle_count,
+            "obstacle_collision_hull_count": obstacle_meshes.collision_hull_count,
         },
     )
     scene_meta_path = save_scene_meta(scene_meta, out_dir / "scene_meta.yaml")
@@ -103,4 +173,5 @@ def reconstruct_scene(
         floor_model=floor_model,
         fused_points_world=fused_pts_world,
         fused_colors=fused.fused_colors,
+        obstacle_meshes=obstacle_meshes,
     )

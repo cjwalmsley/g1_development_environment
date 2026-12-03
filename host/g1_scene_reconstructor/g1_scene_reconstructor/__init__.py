@@ -18,6 +18,12 @@ from g1_scene_reconstructor.kinematics import (
     compute_ankle_sole_points_pelvis,
     compute_g1_link_transforms,
 )
+from g1_scene_reconstructor.obstacle_mesh import (
+    decompose_mesh_coacd,
+    reconstruct_obstacle_surface_meshes,
+    reconstruct_static_obstacles,
+    subtract_fitted_primitives,
+)
 from g1_scene_reconstructor.pipeline import reconstruct_scene
 from g1_scene_reconstructor.preview import (
     PreviewGeometries,
@@ -38,6 +44,8 @@ from g1_scene_reconstructor.types import (
     FusedCloud,
     FusionConfig,
     IcpResult,
+    ObstacleCloud,
+    ObstacleMeshConfig,
     RawCapture,
     ReconstructionConfig,
     ReconstructionResult,
@@ -45,6 +53,7 @@ from g1_scene_reconstructor.types import (
     RoiBounds,
     SceneMeta,
     SelfFilterConfig,
+    StaticObstacleMeshResult,
 )
 
 __version__ = "0.1.0"
@@ -58,6 +67,8 @@ __all__ = [
     "FusedCloud",
     "FusionConfig",
     "IcpResult",
+    "ObstacleCloud",
+    "ObstacleMeshConfig",
     "PreviewGeometries",
     "RawCapture",
     "ReconstructionConfig",
@@ -66,6 +77,7 @@ __all__ = [
     "RoiBounds",
     "SceneMeta",
     "SelfFilterConfig",
+    "StaticObstacleMeshResult",
     "__version__",
     "backproject_rgbd_frame",
     "build_g1_exclusion_volumes",
@@ -73,6 +85,7 @@ __all__ = [
     "compute_ankle_sole_points_pelvis",
     "compute_g1_link_transforms",
     "compute_self_exclusion_mask",
+    "decompose_mesh_coacd",
     "filter_g1_self_returns",
     "fit_conveyor_belt",
     "fit_floor_and_ground_pelvis",
@@ -80,9 +93,12 @@ __all__ = [
     "load_raw_capture",
     "load_scene_meta",
     "preview_scene",
+    "reconstruct_obstacle_surface_meshes",
     "reconstruct_scene",
+    "reconstruct_static_obstacles",
     "run_bounded_point_to_plane_icp",
     "save_point_cloud_ply",
     "save_scene_meta",
+    "subtract_fitted_primitives",
     "transfer_rgb_to_lidar",
 ]

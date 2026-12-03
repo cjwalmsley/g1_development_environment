@@ -369,6 +369,58 @@ class SceneMeta:
 
 
 @dataclass
+class ObstacleMeshConfig:
+    """Parameters for static obstacle surface meshing and CoACD decomposition."""
+
+    enabled: bool = True
+    floor_margin_m: float = 0.025
+    belt_xy_margin_m: float = 0.01
+    belt_z_top_margin_m: float = 0.015
+    belt_z_bottom_margin_m: float = 0.01
+    max_range_m: Optional[float] = 4.0
+    dbscan_eps_m: float = 0.08
+    dbscan_min_points: int = 5
+    voxel_size_m: float = 0.025
+    fill_interior_holes: bool = True
+    max_fill_grid_cells: int = 4_000_000
+    visual_target_triangles: int = 4000
+    visual_decimation_ratio: float = 0.5
+    visual_min_triangles: int = 200
+    coacd_input_max_triangles: int = 4000
+    coacd_threshold: float = 0.06
+    coacd_max_convex_hull_per_cluster: int = 16
+    coacd_preprocess_resolution: int = 40
+    coacd_max_ch_vertex: int = 256
+    coacd_seed: int = 42
+    min_hull_volume_m3: float = 1e-7
+
+
+@dataclass
+class ObstacleCloud:
+    """Remaining static obstacle points in world frame after primitive subtraction."""
+
+    points_world: np.ndarray
+    colors: np.ndarray
+    removed_floor_count: int
+    removed_belt_count: int
+    removed_out_of_range_count: int
+
+
+@dataclass
+class StaticObstacleMeshResult:
+    """Exported visual and CoACD collision meshes for static obstacles."""
+
+    obstacle_cloud: ObstacleCloud
+    visual_mesh_path: Optional[Path]
+    collision_obj_paths: List[Path]
+    collision_stl_paths: List[Path]
+    cluster_count: int
+    raw_visual_triangle_count: int
+    visual_triangle_count: int
+    collision_hull_count: int
+
+
+@dataclass
 class ReconstructionConfig:
     """Top-level configuration for stateless host scene reconstruction."""
 
@@ -377,6 +429,7 @@ class ReconstructionConfig:
     fusion: FusionConfig = field(default_factory=FusionConfig)
     floor: FloorConfig = field(default_factory=FloorConfig)
     conveyor: ConveyorFitConfig = field(default_factory=ConveyorFitConfig)
+    obstacles: ObstacleMeshConfig = field(default_factory=ObstacleMeshConfig)
 
 
 @dataclass
@@ -391,3 +444,4 @@ class ReconstructionResult:
     floor_model: FloorModel
     fused_points_world: np.ndarray
     fused_colors: np.ndarray
+    obstacle_meshes: Optional[StaticObstacleMeshResult] = None

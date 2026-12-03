@@ -43,6 +43,7 @@ class PreviewGeometries:
     belt_travel_arrow: o3d.geometry.TriangleMesh
     world_frame: o3d.geometry.TriangleMesh
     pelvis_frame: o3d.geometry.TriangleMesh
+    obstacle_mesh: Optional[o3d.geometry.TriangleMesh] = None
     roi_box: Optional[o3d.geometry.AxisAlignedBoundingBox] = None
     robot_skeleton: Optional[o3d.geometry.LineSet] = None
 
@@ -56,6 +57,8 @@ class PreviewGeometries:
             self.world_frame,
             self.pelvis_frame,
         ]
+        if self.obstacle_mesh is not None:
+            items.append(self.obstacle_mesh)
         if self.roi_box is not None:
             items.append(self.roi_box)
         if self.robot_skeleton is not None:
@@ -133,6 +136,7 @@ def build_preview_geometries(
     *,
     show_roi: bool = True,
     show_skeleton: bool = True,
+    show_obstacle_mesh: bool = True,
 ) -> PreviewGeometries:
     """Build Open3D overlay geometries for a reconstructed scene directory."""
     root = Path(scene_dir)
@@ -178,6 +182,18 @@ def build_preview_geometries(
     pelvis_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.20)
     pelvis_frame.transform(scene_meta.T_world_pelvis)
 
+    obstacle_mesh: Optional[o3d.geometry.TriangleMesh] = None
+    if show_obstacle_mesh:
+        vis_rel = scene_meta.artifacts.get("static_obstacles_visual_mesh")
+        if isinstance(vis_rel, str) and vis_rel:
+            mesh_path = root / vis_rel
+            if mesh_path.is_file():
+                loaded_mesh = o3d.io.read_triangle_mesh(mesh_path)
+                if len(loaded_mesh.triangles) > 0:
+                    if not loaded_mesh.has_vertex_normals():
+                        loaded_mesh.compute_vertex_normals()
+                    obstacle_mesh = loaded_mesh
+
     roi_box: Optional[o3d.geometry.AxisAlignedBoundingBox] = None
     if show_roi:
         roi = scene_meta.workspace_roi
@@ -198,6 +214,7 @@ def build_preview_geometries(
         belt_travel_arrow=belt_travel_arrow,
         world_frame=world_frame,
         pelvis_frame=pelvis_frame,
+        obstacle_mesh=obstacle_mesh,
         roi_box=roi_box,
         robot_skeleton=robot_skeleton,
     )
@@ -209,10 +226,14 @@ def preview_scene(
     headless: bool = False,
     show_roi: bool = True,
     show_skeleton: bool = True,
+    show_obstacle_mesh: bool = True,
 ) -> PreviewGeometries:
     """Render interactive Open3D alignment preview unless headless=True."""
     geometries = build_preview_geometries(
-        scene_dir, show_roi=show_roi, show_skeleton=show_skeleton
+        scene_dir,
+        show_roi=show_roi,
+        show_skeleton=show_skeleton,
+        show_obstacle_mesh=show_obstacle_mesh,
     )
     if not headless:
         o3d.visualization.draw_geometries(

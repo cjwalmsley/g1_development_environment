@@ -122,6 +122,11 @@ def _build_preview_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Hide G1 standing skeleton overlay",
     )
+    parser.add_argument(
+        "--no-obstacle-mesh",
+        action="store_true",
+        help="Hide reconstructed static obstacle visual mesh",
+    )
     return parser
 
 
@@ -162,6 +167,16 @@ def reconstruct_scene_main(argv: Optional[Sequence[str]] = None) -> int:
         scene_name=args.scene_name,
     )
     belt = result.scene_meta.conveyor_belt
+    obs_tris = (
+        result.obstacle_meshes.visual_triangle_count
+        if result.obstacle_meshes is not None
+        else 0
+    )
+    obs_hulls = (
+        result.obstacle_meshes.collision_hull_count
+        if result.obstacle_meshes is not None
+        else 0
+    )
     print(
         f"Reconstructed scene '{result.scene_meta.scene_name}' -> "
         f"{result.scene_meta_path}\n"
@@ -169,7 +184,8 @@ def reconstruct_scene_main(argv: Optional[Sequence[str]] = None) -> int:
         f"  belt_center_world: {belt.T_world_belt[:3, 3].round(4).tolist()}\n"
         f"  belt_size_xyz: {[round(v, 4) for v in belt.size_xyz]}\n"
         f"  removed_self_returns: lidar={result.fused_cloud.removed_lidar_self_count}, "
-        f"rgbd={result.fused_cloud.removed_rgbd_self_count}"
+        f"rgbd={result.fused_cloud.removed_rgbd_self_count}\n"
+        f"  static_obstacles: visual_triangles={obs_tris}, collision_hulls={obs_hulls}"
     )
 
     if args.preview:
@@ -192,6 +208,7 @@ def preview_scene_main(argv: Optional[Sequence[str]] = None) -> int:
         headless=bool(args.headless),
         show_roi=not args.no_roi,
         show_skeleton=not args.no_skeleton,
+        show_obstacle_mesh=not args.no_obstacle_mesh,
     )
     print(
         f"Loaded preview for '{scene_dir}': "
