@@ -54,7 +54,9 @@ CUSTOM_CAMERA_RES_NAME = "d435_color_resolution"
 
 DEFAULT_CAMERA_WIDTH = 848
 DEFAULT_CAMERA_HEIGHT = 480
+DEFAULT_CAMERA_FX = 610.0
 DEFAULT_CAMERA_FY = 610.0
+CAMERA_SENSOR_PIXEL_PITCH_M = 1e-5
 
 # Maps URDF d435_link (+X forward, +Y left, +Z up) to MuJoCo camera frame
 # (+X right, +Y up, -Z forward).
@@ -88,6 +90,10 @@ class _DerivedUpperBodyElements:
     actuated_joints: List[_ActuatedJointInfo]
     camera_width: int
     camera_height: int
+    camera_fx: float
+    camera_fy: float
+    camera_cx: float
+    camera_cy: float
     camera_fovy_deg: float
 
 
@@ -163,7 +169,7 @@ def _pd_gains_and_armature(
 def _resolve_camera_spec(
     camera_intrinsics: Optional[CameraIntrinsics],
     urdf_path: Optional[Path | str],
-) -> Tuple[np.ndarray, np.ndarray, int, int, float]:
+) -> Tuple[np.ndarray, np.ndarray, int, int, float, float, float, float, float]:
     specs = load_urdf_joint_specs(urdf_path)
     d435_spec = next(
         (
@@ -187,14 +193,45 @@ def _resolve_camera_spec(
     if camera_intrinsics is not None and camera_intrinsics.fy > 0.0:
         width = int(camera_intrinsics.width)
         height = int(camera_intrinsics.height)
+        fx = (
+            float(camera_intrinsics.fx)
+            if camera_intrinsics.fx > 0.0
+            else float(camera_intrinsics.fy)
+        )
         fy = float(camera_intrinsics.fy)
+        cx = float(camera_intrinsics.cx)
+        cy = float(camera_intrinsics.cy)
     else:
         width = DEFAULT_CAMERA_WIDTH
         height = DEFAULT_CAMERA_HEIGHT
+        fx = DEFAULT_CAMERA_FX
         fy = DEFAULT_CAMERA_FY
+        cx = 0.5 * float(width)
+        cy = 0.5 * float(height)
 
     fovy_deg = math.degrees(2.0 * math.atan(float(height) / (2.0 * fy)))
-    return pos, quat_wxyz, width, height, fovy_deg
+    return pos, quat_wxyz, width, height, fx, fy, cx, cy, fovy_deg
+
+
+def _relative_posix_path(target_path: Path, base_dir: Path) -> str:
+    return Path(os.path.relpath(target_path.resolve(), base_dir.resolve())).as_posix()
+
+
+def _resolve_g1_mjcf_path(g1_mjcf_path: Optional[Path | str]) -> Path:
+    resolved = (
+        Path(g1_mjcf_path) if g1_mjcf_path is not None else find_default_g1_mjcf()
+    )
+    if resolved is None:
+        raise FileNotFoundError(
+            f"Could not find {DEFAULT_G1_MJCF_REL_PATH}. "
+            "Run ./scripts/export_g1_assets.sh first."
+        )
+    if not resolved.is_file():
+        raise FileNotFoundError(
+            f"Source G1 MJCF not found at {resolved}. "
+            "Run ./scripts/export_g1_assets.sh to export g1_description assets."
+        )
+    return resolved.resolve()
 
 
 def _clone_element(elem: ET.Element) -> ET.Element:
@@ -217,8 +254,7 @@ def _rewrite_mesh_elements(
             file_attr = cloned.attrib.get("file", "")
             if file_attr:
                 abs_mesh = (mesh_base / file_attr).resolve()
-                rel_mesh = Path(os.path.relpath(abs_mesh, target_dir.resolve()))
-                cloned.set("file", rel_mesh.as_posix())
+                cloned.set("file", _relative_posix_path(abs_mesh, target_dir))
             mesh_elements.append(cloned)
     return mesh_elements
 
@@ -324,13 +360,7 @@ def _build_derived_upper_body_elements(
     urdf_path: Optional[Path | str],
     cfg: MujocoExportConfig,
 ) -> _DerivedUpperBodyElements:
-    src_path = Path(source_mjcf_path).resolve()
-    if not src_path.is_file():
-        raise FileNotFoundError(
-            f"Source G1 MJCF not found at {src_path}. "
-            "Run ./scripts/export_g1_assets.sh to export g1_description assets."
-        )
-
+    src_path = source_mjcf_path.resolve()
     src_root = ET.parse(src_path).getroot()
     mesh_elements = _rewrite_mesh_elements(src_root, src_path.parent, target_dir)
 
@@ -357,9 +387,13 @@ def _build_derived_upper_body_elements(
     if torso_body is None:
         raise ValueError(f"Could not find <body name='torso_link'> in {src_path}")
 
-    cam_pos, cam_quat, cam_w, cam_h, cam_fovy = _resolve_camera_spec(
-        camera_intrinsics, urdf_path
+    cam_pos, cam_quat, cam_w, cam_h, cam_fx, cam_fy, cam_cx, cam_cy, cam_fovy = (
+        _resolve_camera_spec(camera_intrinsics, urdf_path)
     )
+    sensor_w = float(cam_w) * CAMERA_SENSOR_PIXEL_PITCH_M
+    sensor_h = float(cam_h) * CAMERA_SENSOR_PIXEL_PITCH_M
+    # MuJoCo principalpixel is sensor center offset (w/2 - cx, h/2 - cy).
+    principal_px = (0.5 * float(cam_w) - cam_cx, 0.5 * float(cam_h) - cam_cy)
     ET.SubElement(
         torso_body,
         "camera",
@@ -367,7 +401,10 @@ def _build_derived_upper_body_elements(
             "name": D435_CAMERA_NAME,
             "pos": _format_floats(cam_pos, precision=7),
             "quat": _format_floats(cam_quat, precision=8),
-            "fovy": f"{cam_fovy:.6f}",
+            "resolution": f"{cam_w} {cam_h}",
+            "sensorsize": _format_floats((sensor_w, sensor_h), precision=7),
+            "focalpixel": _format_floats((cam_fx, cam_fy), precision=6),
+            "principalpixel": _format_floats(principal_px, precision=6),
         },
     )
 
@@ -377,17 +414,19 @@ def _build_derived_upper_body_elements(
     if sensor_parent is not None:
         sensor_elements = [_clone_element(child) for child in sensor_parent]
 
-    contact_excludes: List[Tuple[str, str]] = [("pelvis", "torso_link")]
-
     return _DerivedUpperBodyElements(
         mesh_elements=mesh_elements,
         pelvis_body=pelvis_body,
         actuator_elements=actuator_elements,
         sensor_elements=sensor_elements,
-        contact_excludes=contact_excludes,
+        contact_excludes=[],
         actuated_joints=actuated_joints,
         camera_width=cam_w,
         camera_height=cam_h,
+        camera_fx=cam_fx,
+        camera_fy=cam_fy,
+        camera_cx=cam_cx,
+        camera_cy=cam_cy,
         camera_fovy_deg=cam_fovy,
     )
 
@@ -486,6 +525,36 @@ def _write_robot_xml(
     tree.write(output_xml_path, encoding="utf-8", xml_declaration=False)
 
 
+def _derive_and_write_upper_body_xml(
+    *,
+    source_mjcf_path: Optional[Path | str],
+    output_xml_path: Path,
+    T_world_pelvis: np.ndarray,
+    standing_joints: Mapping[str, float],
+    camera_intrinsics: Optional[CameraIntrinsics],
+    urdf_path: Optional[Path | str],
+    cfg: MujocoExportConfig,
+) -> _DerivedUpperBodyElements:
+    resolved_src = _resolve_g1_mjcf_path(source_mjcf_path)
+    output_xml_path.parent.mkdir(parents=True, exist_ok=True)
+    elements = _build_derived_upper_body_elements(
+        source_mjcf_path=resolved_src,
+        target_dir=output_xml_path.parent,
+        T_world_pelvis=T_world_pelvis,
+        standing_joints=standing_joints,
+        camera_intrinsics=camera_intrinsics,
+        urdf_path=urdf_path,
+        cfg=cfg,
+    )
+    # Probe contacts without excludes first so we only exclude genuine resting overlaps.
+    _write_robot_xml(elements, output_xml_path, cfg, contact_excludes=())
+    self_contacts = _detect_self_contacts_at_home(output_xml_path)
+    elements.contact_excludes = list(self_contacts)
+    if self_contacts:
+        _write_robot_xml(elements, output_xml_path, cfg, contact_excludes=self_contacts)
+    return elements
+
+
 def derive_upper_body_g1_xml(
     source_mjcf_path: Optional[Path | str],
     output_xml_path: Path | str,
@@ -498,23 +567,10 @@ def derive_upper_body_g1_xml(
 ) -> List[str]:
     """Derive standalone upper-body G1 MJCF pinned at T_world_pelvis with PD control."""
     cfg = config or MujocoExportConfig()
-    resolved_src = (
-        Path(source_mjcf_path)
-        if source_mjcf_path is not None
-        else find_default_g1_mjcf()
-    )
-    if resolved_src is None:
-        raise FileNotFoundError(
-            f"Could not find {DEFAULT_G1_MJCF_REL_PATH}. "
-            "Run ./scripts/export_g1_assets.sh first."
-        )
-
     out_path = Path(output_xml_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    elements = _build_derived_upper_body_elements(
-        source_mjcf_path=resolved_src,
-        target_dir=out_path.parent,
+    elements = _derive_and_write_upper_body_xml(
+        source_mjcf_path=source_mjcf_path,
+        output_xml_path=out_path,
         T_world_pelvis=T_world_pelvis,
         standing_joints=standing_joints,
         camera_intrinsics=camera_intrinsics,
@@ -522,23 +578,10 @@ def derive_upper_body_g1_xml(
         cfg=cfg,
     )
 
-    # Probe contacts without excludes first so we only exclude genuine resting overlaps.
-    _write_robot_xml(elements, out_path, cfg, contact_excludes=())
-    self_contacts = _detect_self_contacts_at_home(out_path)
-    if self_contacts:
-        elements.contact_excludes = list(self_contacts)
-        _write_robot_xml(elements, out_path, cfg, contact_excludes=self_contacts)
-    else:
-        elements.contact_excludes = []
-
     if cfg.validate_compile:
         mujoco.MjModel.from_xml_path(str(out_path))
 
     return [info.name for info in elements.actuated_joints]
-
-
-def _relative_posix_path(target_path: Path, base_dir: Path) -> str:
-    return Path(os.path.relpath(target_path.resolve(), base_dir.resolve())).as_posix()
 
 
 def _resolve_obstacle_asset_paths(
@@ -580,7 +623,9 @@ def _build_scene_xml(
     cfg: MujocoExportConfig,
 ) -> ET.Element:
     belt = scene_meta.conveyor_belt
-    belt_center = np.asarray(belt.T_world_belt[:3, 3], dtype=np.float64)
+    belt_center = np.asarray(belt.T_world_belt[:3, 3], dtype=np.float64).copy()
+    # Anchor the belt top surface at top_z_world so editing thickness preserves Z.
+    belt_center[2] = float(belt.top_z_world) - 0.5 * float(belt.size_xyz[2])
     r_wb = np.asarray(belt.T_world_belt[:3, :3], dtype=np.float64)
     belt_axis_local = r_wb.T @ belt_axis_world
     belt_axis_local = belt_axis_local / float(np.linalg.norm(belt_axis_local))
@@ -900,29 +945,15 @@ def export_mujoco_scene(
     robot_xml_path = mujoco_dir / "g1_upper_body.xml"
     scene_xml_path = mujoco_dir / "scene.xml"
 
-    resolved_src = (
-        Path(g1_mjcf_path) if g1_mjcf_path is not None else find_default_g1_mjcf()
-    )
-    if resolved_src is None:
-        raise FileNotFoundError(
-            f"Could not find {DEFAULT_G1_MJCF_REL_PATH}. "
-            "Run ./scripts/export_g1_assets.sh first."
-        )
-
-    elements = _build_derived_upper_body_elements(
-        source_mjcf_path=resolved_src,
-        target_dir=mujoco_dir,
+    elements = _derive_and_write_upper_body_xml(
+        source_mjcf_path=g1_mjcf_path,
+        output_xml_path=robot_xml_path,
         T_world_pelvis=scene_meta.T_world_pelvis,
         standing_joints=scene_meta.standing_joints,
         camera_intrinsics=scene_meta.camera_intrinsics,
         urdf_path=urdf_path,
         cfg=cfg,
     )
-    _write_robot_xml(elements, robot_xml_path, cfg, contact_excludes=())
-    self_contacts = _detect_self_contacts_at_home(robot_xml_path)
-    elements.contact_excludes = list(self_contacts)
-    if self_contacts:
-        _write_robot_xml(elements, robot_xml_path, cfg, contact_excludes=self_contacts)
 
     vis_mesh_path, col_mesh_paths = _resolve_obstacle_asset_paths(
         resolved_scene_dir, scene_meta

@@ -88,8 +88,8 @@ def test_derive_upper_body_g1_xml_pins_pelvis_locks_legs_and_mounts_d435(
         height=480,
         fx=612.0,
         fy=615.0,
-        cx=424.0,
-        cy=240.0,
+        cx=432.0,
+        cy=233.0,
     )
 
     robot_xml_path = tmp_path / "mujoco" / "g1_upper_body.xml"
@@ -199,22 +199,34 @@ def test_derive_upper_body_g1_xml_pins_pelvis_locks_legs_and_mounts_d435(
 
     expected_fovy = math.degrees(2.0 * math.atan(480.0 / (2.0 * 615.0)))
     assert np.isclose(model.cam_fovy[cam_id], expected_fovy, atol=1e-3)
+    assert tuple(model.cam_resolution[cam_id]) == (848, 480)
+    # MuJoCo stores intrinsic as (focal_x, focal_y, principal_x, principal_y) in meters.
+    px_pitch = float(model.cam_sensorsize[cam_id, 0]) / 848.0
+    assert np.isclose(
+        float(model.cam_intrinsic[cam_id, 0]) / px_pitch, 612.0, atol=1e-2
+    )
+    assert np.isclose(
+        float(model.cam_intrinsic[cam_id, 1]) / px_pitch, 615.0, atol=1e-2
+    )
+    assert np.isclose(
+        424.0 - float(model.cam_intrinsic[cam_id, 2]) / px_pitch, 432.0, atol=1e-2
+    )
+    assert np.isclose(
+        240.0 - float(model.cam_intrinsic[cam_id, 3]) / px_pitch, 233.0, atol=1e-2
+    )
 
 
-def test_export_scene_composes_world_and_reflects_scene_meta_edits(tmp_path: Path):
-    """export-scene composes G1 + floor + belt + obstacles and updates on re-export."""
-    import yaml
-
-    from g1_scene_reconstructor.cli import export_scene_main
-    from g1_scene_reconstructor.io import load_scene_meta
+def _build_reconstructed_volumetric_scene(
+    tmp_path: Path, *, name: str, pelvis_roll_deg: float = -1.5
+) -> Path:
     from g1_scene_reconstructor.pipeline import reconstruct_scene
     from g1_scene_reconstructor.types import ReconstructionConfig
     from tests.fixtures import create_synthetic_raw_capture
 
-    capture_dir, gt = create_synthetic_raw_capture(
-        tmp_path / "raw_export",
+    capture_dir, _ = create_synthetic_raw_capture(
+        tmp_path / f"raw_{name}",
         pelvis_pitch_deg=2.0,
-        pelvis_roll_deg=-1.0,
+        pelvis_roll_deg=pelvis_roll_deg,
         belt_center_xy=(0.65, 0.05),
         belt_top_z=0.82,
         belt_length=1.20,
@@ -224,12 +236,42 @@ def test_export_scene_composes_world_and_reflects_scene_meta_edits(tmp_path: Pat
         include_obstacles=True,
         volumetric_obstacles=True,
     )
-    scene_dir = tmp_path / "scene_export"
+    scene_dir = tmp_path / f"scene_{name}"
     reconstruct_scene(
         capture_dir,
         scene_dir,
         ReconstructionConfig(),
-        scene_name="export_cell",
+        scene_name=f"{name}_cell",
+    )
+    return scene_dir
+
+
+def _edit_conveyor_meta(
+    scene_dir: Path,
+    *,
+    belt_travel_axis: list[float],
+    belt_speed_mps: float,
+    size_xyz: list[float],
+) -> None:
+    import yaml
+
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        raw_meta = yaml.safe_load(handle)
+    raw_meta["conveyor_belt"]["belt_travel_axis"] = [float(v) for v in belt_travel_axis]
+    raw_meta["conveyor_belt"]["belt_speed_mps"] = float(belt_speed_mps)
+    raw_meta["conveyor_belt"]["size_xyz"] = [float(v) for v in size_xyz]
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+
+
+def test_export_scene_composes_world_and_reflects_scene_meta_edits(tmp_path: Path):
+    """export-scene composes G1 + floor + belt + obstacles and updates on re-export."""
+    from g1_scene_reconstructor.cli import export_scene_main
+    from g1_scene_reconstructor.io import load_scene_meta
+
+    scene_dir = _build_reconstructed_volumetric_scene(
+        tmp_path, name="export", pelvis_roll_deg=-1.0
     )
 
     rc = export_scene_main(["--scene", str(scene_dir)])
@@ -289,27 +331,34 @@ def test_export_scene_composes_world_and_reflects_scene_meta_edits(tmp_path: Pat
         assert model.geom_contype[col_gid] > 0
 
     # Edit scene_meta.yaml without re-running reconstruction and re-export.
-    with open(scene_dir / "scene_meta.yaml", "r", encoding="utf-8") as handle:
-        raw_meta = yaml.safe_load(handle)
-    raw_meta["conveyor_belt"]["belt_travel_axis"] = [1.0, 0.0, 0.0]
-    raw_meta["conveyor_belt"]["belt_speed_mps"] = 0.27
-    raw_meta["conveyor_belt"]["size_xyz"] = [1.40, 0.56, 0.06]
-    with open(scene_dir / "scene_meta.yaml", "w", encoding="utf-8") as handle:
-        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+    _edit_conveyor_meta(
+        scene_dir,
+        belt_travel_axis=[1.0, 0.0, 0.0],
+        belt_speed_mps=0.27,
+        size_xyz=[1.40, 0.56, 0.08],
+    )
 
-    assert export_scene_main(["--scene", str(scene_dir), "--format", "mujoco"]) == 0
+    assert export_scene_main(["--scene", str(scene_dir)]) == 0
 
     updated_model = mujoco.MjModel.from_xml_path(str(scene_xml))
     updated_data = mujoco.MjData(updated_model)
     mujoco.mj_resetDataKeyframe(updated_model, updated_data, 0)
     mujoco.mj_forward(updated_model, updated_data)
 
+    upd_belt_bid = mujoco.mj_name2id(
+        updated_model, mujoco.mjtObj.mjOBJ_BODY, "conveyor_belt"
+    )
     upd_belt_gid = mujoco.mj_name2id(
         updated_model, mujoco.mjtObj.mjOBJ_GEOM, "conveyor_belt_geom"
     )
     assert np.allclose(
-        updated_model.geom_size[upd_belt_gid], [0.70, 0.28, 0.03], atol=1e-5
+        updated_model.geom_size[upd_belt_gid], [0.70, 0.28, 0.04], atol=1e-5
     )
+    # Editing thickness keeps belt top surface anchored at top_z_world.
+    upd_top_z = float(updated_data.xpos[upd_belt_bid, 2]) + float(
+        updated_model.geom_size[upd_belt_gid, 2]
+    )
+    assert np.isclose(upd_top_z, meta.conveyor_belt.top_z_world, atol=1e-5)
 
     speed_id = mujoco.mj_name2id(
         updated_model, mujoco.mjtObj.mjOBJ_NUMERIC, "belt_speed_mps"
@@ -434,7 +483,6 @@ def _measure_parcel_transport(
 def test_mujoco_runner_keeps_g1_upright_moves_belt_and_renders_rgbd(tmp_path: Path):
     """End-to-end headless MuJoCo verifies G1 stance, belt transport, RGB-D, & edits."""
     import cv2
-    import yaml
 
     from g1_scene_reconstructor.cli import (
         export_scene_main,
@@ -442,30 +490,8 @@ def test_mujoco_runner_keeps_g1_upright_moves_belt_and_renders_rgbd(tmp_path: Pa
     )
     from g1_scene_reconstructor.io import load_scene_meta
     from g1_scene_reconstructor.mujoco_runner import MujocoSceneRunner
-    from g1_scene_reconstructor.pipeline import reconstruct_scene
-    from g1_scene_reconstructor.types import ReconstructionConfig
-    from tests.fixtures import create_synthetic_raw_capture
 
-    capture_dir, _ = create_synthetic_raw_capture(
-        tmp_path / "raw_sim",
-        pelvis_pitch_deg=2.0,
-        pelvis_roll_deg=-1.5,
-        belt_center_xy=(0.65, 0.05),
-        belt_top_z=0.82,
-        belt_length=1.20,
-        belt_width=0.45,
-        belt_yaw_deg=78.0,
-        include_self_returns=True,
-        include_obstacles=True,
-        volumetric_obstacles=True,
-    )
-    scene_dir = tmp_path / "scene_sim"
-    reconstruct_scene(
-        capture_dir,
-        scene_dir,
-        ReconstructionConfig(),
-        scene_name="sim_cell",
-    )
+    scene_dir = _build_reconstructed_volumetric_scene(tmp_path, name="sim")
     assert export_scene_main(["--scene", str(scene_dir)]) == 0
 
     meta = load_scene_meta(scene_dir / "scene_meta.yaml")
@@ -526,15 +552,14 @@ def test_mujoco_runner_keeps_g1_upright_moves_belt_and_renders_rgbd(tmp_path: Pa
     )
 
     # 3. Edit scene_meta.yaml (reverse/rotate axis, new speed, wider belt) & re-export.
-    with open(scene_dir / "scene_meta.yaml", "r", encoding="utf-8") as handle:
-        raw_meta = yaml.safe_load(handle)
     new_axis = [float(-belt_axis_init[0]), float(-belt_axis_init[1]), 0.0]
     new_speed = 0.22
-    raw_meta["conveyor_belt"]["belt_travel_axis"] = new_axis
-    raw_meta["conveyor_belt"]["belt_speed_mps"] = new_speed
-    raw_meta["conveyor_belt"]["size_xyz"] = [1.40, 0.55, 0.05]
-    with open(scene_dir / "scene_meta.yaml", "w", encoding="utf-8") as handle:
-        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+    _edit_conveyor_meta(
+        scene_dir,
+        belt_travel_axis=new_axis,
+        belt_speed_mps=new_speed,
+        size_xyz=[1.40, 0.55, 0.05],
+    )
 
     assert export_scene_main(["--scene", str(scene_dir)]) == 0
     meta_updated = load_scene_meta(scene_dir / "scene_meta.yaml")

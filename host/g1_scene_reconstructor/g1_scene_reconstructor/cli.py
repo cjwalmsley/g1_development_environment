@@ -106,20 +106,35 @@ def _build_reconstruct_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_preview_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Display Open3D alignment preview for a reconstructed scene."
-    )
+def _add_scene_dir_args(parser: argparse.ArgumentParser, help_text: str) -> None:
     parser.add_argument(
         "scene_pos",
         nargs="?",
         default=None,
-        help="Reconstructed scene directory containing scene_meta.yaml",
+        help=help_text,
     )
     parser.add_argument(
         "--scene",
         default=None,
-        help="Reconstructed scene directory containing scene_meta.yaml",
+        help=help_text,
+    )
+
+
+def _resolve_scene_dir_arg(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, label: str
+) -> str:
+    scene_path = args.scene or args.scene_pos
+    if not scene_path:
+        parser.error(f"Provide {label} via positional arg or --scene")
+    return str(scene_path)
+
+
+def _build_preview_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Display Open3D alignment preview for a reconstructed scene."
+    )
+    _add_scene_dir_args(
+        parser, "Reconstructed scene directory containing scene_meta.yaml"
     )
     parser.add_argument(
         "--headless",
@@ -210,11 +225,7 @@ def preview_scene_main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the Open3D scene alignment preview CLI."""
     parser = _build_preview_parser()
     args = parser.parse_args(argv)
-    scene_dir = args.scene or args.scene_pos
-    if not scene_dir:
-        parser.error(
-            "Provide a reconstructed scene directory via positional arg or --scene"
-        )
+    scene_dir = _resolve_scene_dir_arg(parser, args, "a reconstructed scene directory")
 
     geoms = preview_scene(
         scene_dir,
@@ -237,22 +248,8 @@ def _build_export_parser() -> argparse.ArgumentParser:
             "to MuJoCo simulation XML."
         )
     )
-    parser.add_argument(
-        "scene_pos",
-        nargs="?",
-        default=None,
-        help="Reconstructed scene directory containing scene_meta.yaml",
-    )
-    parser.add_argument(
-        "--scene",
-        default=None,
-        help="Reconstructed scene directory containing scene_meta.yaml",
-    )
-    parser.add_argument(
-        "--format",
-        choices=("mujoco",),
-        default="mujoco",
-        help="Target simulation export format (default: mujoco)",
+    _add_scene_dir_args(
+        parser, "Reconstructed scene directory containing scene_meta.yaml"
     )
     parser.add_argument(
         "--output",
@@ -276,11 +273,7 @@ def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the simulation scene export CLI."""
     parser = _build_export_parser()
     args = parser.parse_args(argv)
-    scene_dir = args.scene or args.scene_pos
-    if not scene_dir:
-        parser.error(
-            "Provide a reconstructed scene directory via positional arg or --scene"
-        )
+    scene_dir = _resolve_scene_dir_arg(parser, args, "a reconstructed scene directory")
 
     result = export_mujoco_scene(
         scene_dir,
@@ -308,17 +301,7 @@ def _build_run_mujoco_parser() -> argparse.ArgumentParser:
             "or headless mode with simulated D435i RGB-D rendering."
         )
     )
-    parser.add_argument(
-        "scene_pos",
-        nargs="?",
-        default=None,
-        help="Path to scene directory or mujoco/scene.xml",
-    )
-    parser.add_argument(
-        "--scene",
-        default=None,
-        help="Path to scene directory or mujoco/scene.xml",
-    )
+    _add_scene_dir_args(parser, "Path to scene directory or mujoco/scene.xml")
     parser.add_argument(
         "--headless",
         action="store_true",
@@ -355,11 +338,7 @@ def run_mujoco_scene_main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the MuJoCo workstation simulation launcher CLI."""
     parser = _build_run_mujoco_parser()
     args = parser.parse_args(argv)
-    scene_path = args.scene or args.scene_pos
-    if not scene_path:
-        parser.error(
-            "Provide a scene directory or scene.xml via positional arg or --scene"
-        )
+    scene_path = _resolve_scene_dir_arg(parser, args, "a scene directory or scene.xml")
 
     frame = run_mujoco_scene(
         scene_path,
