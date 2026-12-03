@@ -21,11 +21,11 @@ from g1_scene_reconstructor.kinematics import (
     compute_ankle_sole_points_pelvis,
     compute_g1_link_transforms,
 )
-from g1_scene_reconstructor.mujoco_export import (
+from g1_scene_reconstructor.mujoco_export import export_mujoco_scene
+from g1_scene_reconstructor.mujoco_robot import (
     D435_CAMERA_NAME,
     LOWER_BODY_LEG_JOINTS,
     derive_upper_body_g1_xml,
-    export_mujoco_scene,
     find_default_g1_mjcf,
 )
 from g1_scene_reconstructor.mujoco_runner import (

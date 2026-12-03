@@ -14,7 +14,6 @@ import numpy as np
 from g1_scene_reconstructor.mujoco_export import (
     CONVEYOR_BELT_ACTUATOR_NAME,
     CONVEYOR_BELT_JOINT_NAME,
-    CUSTOM_BELT_AXIS_NAME,
     CUSTOM_BELT_SPEED_NAME,
     CUSTOM_CAMERA_RES_NAME,
     D435_CAMERA_NAME,
@@ -42,7 +41,6 @@ class BeltDriveState:
     qvel_adr: int
     actuator_id: int
     speed_mps: float
-    travel_axis_world: np.ndarray
 
 
 def resolve_scene_xml_path(scene_path: Path | str) -> Path:
@@ -134,19 +132,12 @@ class MujocoSceneRunner:
                 else 0.0
             )
 
-        axis_num = _read_custom_numeric(self.model, CUSTOM_BELT_AXIS_NAME)
-        if axis_num is not None and len(axis_num) == 3:
-            axis_world = axis_num
-        else:
-            axis_world = np.asarray(self.data.xaxis[joint_id], dtype=np.float64).copy()
-
         return BeltDriveState(
             joint_id=int(joint_id),
             qpos_adr=int(self.model.jnt_qposadr[joint_id]),
             qvel_adr=int(self.model.jnt_dofadr[joint_id]),
             actuator_id=int(act_id),
             speed_mps=speed,
-            travel_axis_world=axis_world,
         )
 
     def __enter__(self) -> "MujocoSceneRunner":
@@ -227,12 +218,13 @@ class MujocoSceneRunner:
         steps_taken = 0
         with mujoco.viewer.launch_passive(self.model, self.data) as viewer:
             while viewer.is_running():
-                if duration_s is not None and float(self.data.time) >= float(
-                    duration_s
-                ):
-                    break
                 step_start = time.perf_counter()
-                self.step(1)
+                with viewer.lock():
+                    if duration_s is not None and float(self.data.time) >= float(
+                        duration_s
+                    ):
+                        break
+                    self.step(1)
                 steps_taken += 1
                 viewer.sync()
                 if realtime:

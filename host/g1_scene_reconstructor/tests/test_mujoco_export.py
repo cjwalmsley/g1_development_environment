@@ -1,5 +1,6 @@
 """End-to-end host tests for MuJoCo scene export and simulation runner."""
 
+from contextlib import contextmanager
 import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -524,6 +525,17 @@ def test_mujoco_runner_keeps_g1_upright_moves_belt_and_renders_rgbd(tmp_path: Pa
         assert torso_drift < 0.02
         assert torso_tilt_deg < 2.0
 
+        checked_joints = []
+        for jid in range(runner.model.njnt):
+            jname = mujoco.mj_id2name(runner.model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+            if not jname or jname == "conveyor_belt_slide":
+                continue
+            qadr = int(runner.model.jnt_qposadr[jid])
+            expected_angle = float(meta.standing_joints.get(jname, 0.0))
+            assert abs(float(runner.data.qpos[qadr]) - expected_angle) < 0.06
+            checked_joints.append(jname)
+        assert len(checked_joints) == 31
+
         frame = runner.render_rgbd()
         assert frame.rgb.shape == (480, 848, 3)
         assert frame.rgb.dtype == np.uint8
@@ -621,11 +633,23 @@ def test_mujoco_runner_interactive_viewer_loop(tmp_path: Path, monkeypatch):
     class _FakeViewerHandle:
         def __init__(self) -> None:
             self.sync_calls = 0
+            self.lock_calls = 0
+            self._locked = False
 
         def is_running(self) -> bool:
             return self.sync_calls < 3
 
+        @contextmanager
+        def lock(self):
+            self.lock_calls += 1
+            self._locked = True
+            try:
+                yield
+            finally:
+                self._locked = False
+
         def sync(self) -> None:
+            assert not self._locked
             self.sync_calls += 1
 
         def __enter__(self) -> "_FakeViewerHandle":
@@ -643,4 +667,5 @@ def test_mujoco_runner_interactive_viewer_loop(tmp_path: Path, monkeypatch):
 
     result = run_mujoco_scene(scene_dir, headless=False)
     assert result is None
+    assert fake_handle.lock_calls == 3
     assert fake_handle.sync_calls == 3
