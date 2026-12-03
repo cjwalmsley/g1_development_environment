@@ -1,0 +1,393 @@
+"""Shared dataclasses and configuration contracts for host scene reconstruction."""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+import numpy as np
+
+
+@dataclass
+class CameraIntrinsics:
+    """Pinhole camera intrinsics matching metadata.yaml."""
+
+    width: int
+    height: int
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    frame_id: str = "d435_color_optical_frame"
+    distortion_model: str = "plumb_bob"
+    D: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0])
+
+    def to_dict(self) -> Dict[str, object]:
+        """Serialize intrinsics to a plain YAML-friendly dict."""
+        return {
+            "width": int(self.width),
+            "height": int(self.height),
+            "fx": float(self.fx),
+            "fy": float(self.fy),
+            "cx": float(self.cx),
+            "cy": float(self.cy),
+            "K": [
+                float(self.fx),
+                0.0,
+                float(self.cx),
+                0.0,
+                float(self.fy),
+                float(self.cy),
+                0.0,
+                0.0,
+                1.0,
+            ],
+            "D": [float(v) for v in self.D],
+            "distortion_model": str(self.distortion_model),
+            "frame_id": str(self.frame_id),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "CameraIntrinsics":
+        """Construct CameraIntrinsics from a parsed YAML dictionary."""
+        raw_d = data.get("D", [0.0, 0.0, 0.0, 0.0, 0.0])
+        d_list = [float(v) for v in raw_d] if isinstance(raw_d, list) else []
+        return cls(
+            width=int(data["width"]),
+            height=int(data["height"]),
+            fx=float(data["fx"]),
+            fy=float(data["fy"]),
+            cx=float(data["cx"]),
+            cy=float(data["cy"]),
+            frame_id=str(data.get("frame_id", "d435_color_optical_frame")),
+            distortion_model=str(data.get("distortion_model", "plumb_bob")),
+            D=d_list,
+        )
+
+
+@dataclass
+class RgbdFrame:
+    """Single synchronized RGB-D frame resolved into pelvis."""
+
+    rgb: np.ndarray
+    depth_m: np.ndarray
+    T_pelvis_camera: np.ndarray
+    color_stamp_ns: int = 0
+    depth_stamp_ns: int = 0
+
+
+@dataclass
+class RawCapture:
+    """ROS-free raw_capture bundle loaded from disk."""
+
+    capture_dir: Path
+    schema_version: int
+    mode: str
+    root_frame: str
+    scene_name: Optional[str]
+    item_name: Optional[str]
+    lidar_points_pelvis: np.ndarray
+    rgbd_frames: List[RgbdFrame]
+    color_intrinsics: Optional[CameraIntrinsics]
+    kinematic_transforms: Dict[str, np.ndarray]
+    positions_by_name: Dict[str, float]
+    gravity_direction_pelvis: Optional[np.ndarray]
+    metadata: Dict[str, object]
+
+
+@dataclass
+class RoiBounds:
+    """Axis-aligned workspace ROI in world frame (meters)."""
+
+    x_min: float = 0.25
+    x_max: float = 2.00
+    y_min: float = -1.10
+    y_max: float = 1.10
+    z_min: float = 0.45
+    z_max: float = 1.25
+
+    def to_dict(self) -> Dict[str, float]:
+        """Serialize ROI bounds to a YAML-friendly dict."""
+        return {
+            "x_min": float(self.x_min),
+            "x_max": float(self.x_max),
+            "y_min": float(self.y_min),
+            "y_max": float(self.y_max),
+            "z_min": float(self.z_min),
+            "z_max": float(self.z_max),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "RoiBounds":
+        """Construct RoiBounds from a parsed YAML dictionary."""
+        return cls(
+            x_min=float(data["x_min"]),
+            x_max=float(data["x_max"]),
+            y_min=float(data["y_min"]),
+            y_max=float(data["y_max"]),
+            z_min=float(data["z_min"]),
+            z_max=float(data["z_max"]),
+        )
+
+
+@dataclass
+class SelfFilterConfig:
+    """Parameters for filtering G1 body self-returns."""
+
+    enabled: bool = True
+    padding_m: float = 0.03
+    urdf_path: Optional[Path] = None
+
+
+@dataclass
+class FusionConfig:
+    """Parameters for Mid-360 + D435i sensor fusion and denoising."""
+
+    voxel_size_m: float = 0.01
+    lidar_sor_nb_neighbors: int = 20
+    lidar_sor_std_ratio: float = 2.0
+    rgbd_min_depth_m: float = 0.20
+    rgbd_max_depth_m: float = 2.50
+    rgbd_stride: int = 1
+    rgbd_sor_nb_neighbors: int = 20
+    rgbd_sor_std_ratio: float = 2.0
+    enable_icp: bool = True
+    icp_max_correspondence_m: float = 0.04
+    icp_max_translation_m: float = 0.05
+    icp_max_rotation_deg: float = 5.0
+    icp_min_fitness: float = 0.15
+    color_transfer_radius_m: float = 0.04
+    default_lidar_rgb: Tuple[float, float, float] = (0.65, 0.65, 0.65)
+
+
+@dataclass
+class IcpResult:
+    """Bounded point-to-plane ICP registration result."""
+
+    transform: np.ndarray
+    fitness: float
+    inlier_rmse: float
+    clamped: bool
+    applied: bool
+
+
+@dataclass
+class FusedCloud:
+    """Outputs and diagnostics from multi-sensor fusion in pelvis frame."""
+
+    lidar_points_pelvis: np.ndarray
+    lidar_colors: np.ndarray
+    rgbd_points_pelvis: np.ndarray
+    rgbd_colors: np.ndarray
+    fused_points_pelvis: np.ndarray
+    fused_colors: np.ndarray
+    icp_applied: bool
+    icp_fitness: float
+    icp_inlier_rmse: float
+    icp_transform: np.ndarray
+    icp_clamped: bool
+    removed_lidar_self_count: int
+    removed_rgbd_self_count: int
+
+
+@dataclass
+class FloorConfig:
+    """Parameters for floor RANSAC fitting and ankle/IMU validation."""
+
+    ankle_sole_offset_z_m: float = -0.035
+    low_z_margin_m: float = 0.25
+    ransac_distance_threshold_m: float = 0.012
+    ransac_n: int = 3
+    ransac_iterations: int = 1000
+    max_gravity_deviation_deg: float = 15.0
+    max_ankle_sole_error_m: float = 0.15
+    require_imu_validation: bool = False
+    seed: int = 42
+
+
+@dataclass
+class FloorModel:
+    """Fitted floor plane and resulting world-to-pelvis grounding transform."""
+
+    T_world_pelvis: np.ndarray
+    plane_normal_pelvis: np.ndarray
+    plane_d_pelvis: float
+    pelvis_height_m: float
+    inlier_count: int
+    imu_gravity_angle_deg: Optional[float]
+    mean_ankle_sole_error_m: Optional[float]
+
+    def to_dict(self) -> Dict[str, object]:
+        """Serialize floor metadata to a YAML-friendly dict."""
+        return {
+            "z_height": 0.0,
+            "pelvis_height_m": float(self.pelvis_height_m),
+            "plane_normal_pelvis": [float(v) for v in self.plane_normal_pelvis],
+            "plane_d_pelvis": float(self.plane_d_pelvis),
+            "inlier_count": int(self.inlier_count),
+            "imu_gravity_angle_deg": (
+                float(self.imu_gravity_angle_deg)
+                if self.imu_gravity_angle_deg is not None
+                else None
+            ),
+            "mean_ankle_sole_error_m": (
+                float(self.mean_ankle_sole_error_m)
+                if self.mean_ankle_sole_error_m is not None
+                else None
+            ),
+        }
+
+
+@dataclass
+class ConveyorFitConfig:
+    """Parameters for fitting the horizontal conveyor belt surface box."""
+
+    ransac_distance_threshold_m: float = 0.008
+    ransac_n: int = 3
+    ransac_iterations: int = 1000
+    max_tilt_deg: float = 8.0
+    max_plane_attempts: int = 5
+    dbscan_eps_m: float = 0.06
+    dbscan_min_points: int = 25
+    belt_thickness_m: float = 0.05
+    default_belt_speed_mps: float = 0.10
+    seed: int = 42
+
+
+@dataclass
+class ConveyorBeltBox:
+    """Fitted oriented box representing the conveyor belt top surface."""
+
+    T_world_belt: np.ndarray
+    size_xyz: Tuple[float, float, float]
+    top_z_world: float
+    belt_travel_axis: List[float]
+    belt_speed_mps: float
+    inlier_count: int
+
+    def to_dict(self) -> Dict[str, object]:
+        """Serialize belt pose, dimensions, and editable motion parameters."""
+        return {
+            "T_world_belt": [[float(c) for c in row] for row in self.T_world_belt],
+            "size_xyz": [float(v) for v in self.size_xyz],
+            "top_z_world": float(self.top_z_world),
+            "belt_travel_axis": [float(v) for v in self.belt_travel_axis],
+            "belt_speed_mps": float(self.belt_speed_mps),
+            "inlier_count": int(self.inlier_count),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "ConveyorBeltBox":
+        """Construct ConveyorBeltBox from a parsed YAML dictionary."""
+        raw_t = np.asarray(data["T_world_belt"], dtype=np.float64).copy()
+        if raw_t.shape != (4, 4):
+            raise ValueError(
+                f"conveyor_belt.T_world_belt must be 4x4, got {raw_t.shape}"
+            )
+        raw_size = data["size_xyz"]
+        if not isinstance(raw_size, list) or len(raw_size) != 3:
+            raise ValueError("conveyor_belt.size_xyz must be a 3-element list")
+        raw_axis = data["belt_travel_axis"]
+        if not isinstance(raw_axis, list) or len(raw_axis) != 3:
+            raise ValueError("conveyor_belt.belt_travel_axis must be a 3-element list")
+        return cls(
+            T_world_belt=raw_t,
+            size_xyz=(float(raw_size[0]), float(raw_size[1]), float(raw_size[2])),
+            top_z_world=float(data["top_z_world"]),
+            belt_travel_axis=[float(v) for v in raw_axis],
+            belt_speed_mps=float(data["belt_speed_mps"]),
+            inlier_count=int(data.get("inlier_count", 0)),
+        )
+
+
+@dataclass
+class SceneMeta:
+    """Canonical human-editable scene manifest (scene_meta.yaml)."""
+
+    schema_version: int
+    scene_name: str
+    T_world_pelvis: np.ndarray
+    floor: Dict[str, object]
+    workspace_roi: RoiBounds
+    conveyor_belt: ConveyorBeltBox
+    standing_joints: Dict[str, float]
+    camera_intrinsics: Optional[CameraIntrinsics]
+    artifacts: Dict[str, object] = field(default_factory=dict)
+    items: Dict[str, object] = field(default_factory=dict)
+    diagnostics: Dict[str, object] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, object]:
+        """Serialize canonical scene metadata to a YAML-friendly dict."""
+        return {
+            "schema_version": int(self.schema_version),
+            "scene_name": str(self.scene_name),
+            "T_world_pelvis": [[float(c) for c in row] for row in self.T_world_pelvis],
+            "floor": dict(self.floor),
+            "workspace_roi": self.workspace_roi.to_dict(),
+            "conveyor_belt": self.conveyor_belt.to_dict(),
+            "standing_joints": {k: float(v) for k, v in self.standing_joints.items()},
+            "camera_intrinsics": (
+                self.camera_intrinsics.to_dict()
+                if self.camera_intrinsics is not None
+                else None
+            ),
+            "artifacts": dict(self.artifacts),
+            "items": dict(self.items),
+            "diagnostics": dict(self.diagnostics),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SceneMeta":
+        """Construct SceneMeta from a parsed YAML dictionary."""
+        raw_t = np.asarray(data["T_world_pelvis"], dtype=np.float64)
+        roi_raw = data["workspace_roi"]
+        belt_raw = data["conveyor_belt"]
+        joints_raw = data.get("standing_joints", {})
+        intr_raw = data.get("camera_intrinsics")
+        if not isinstance(roi_raw, dict):
+            raise ValueError("workspace_roi must be a mapping")
+        if not isinstance(belt_raw, dict):
+            raise ValueError("conveyor_belt must be a mapping")
+        if not isinstance(joints_raw, dict):
+            raise ValueError("standing_joints must be a mapping")
+        return cls(
+            schema_version=int(data["schema_version"]),
+            scene_name=str(data["scene_name"]),
+            T_world_pelvis=raw_t,
+            floor=dict(data.get("floor", {})),
+            workspace_roi=RoiBounds.from_dict(roi_raw),
+            conveyor_belt=ConveyorBeltBox.from_dict(belt_raw),
+            standing_joints={str(k): float(v) for k, v in joints_raw.items()},
+            camera_intrinsics=(
+                CameraIntrinsics.from_dict(intr_raw)
+                if isinstance(intr_raw, dict)
+                else None
+            ),
+            artifacts=dict(data.get("artifacts", {})),
+            items=dict(data.get("items", {})),
+            diagnostics=dict(data.get("diagnostics", {})),
+        )
+
+
+@dataclass
+class ReconstructionConfig:
+    """Top-level configuration for stateless host scene reconstruction."""
+
+    workspace_roi: RoiBounds = field(default_factory=RoiBounds)
+    self_filter: SelfFilterConfig = field(default_factory=SelfFilterConfig)
+    fusion: FusionConfig = field(default_factory=FusionConfig)
+    floor: FloorConfig = field(default_factory=FloorConfig)
+    conveyor: ConveyorFitConfig = field(default_factory=ConveyorFitConfig)
+
+
+@dataclass
+class ReconstructionResult:
+    """In-memory outputs returned by reconstruct_scene()."""
+
+    scene_dir: Path
+    scene_meta_path: Path
+    fused_cloud_path: Path
+    scene_meta: SceneMeta
+    fused_cloud: FusedCloud
+    floor_model: FloorModel
+    fused_points_world: np.ndarray
+    fused_colors: np.ndarray

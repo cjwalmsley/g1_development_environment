@@ -1,0 +1,505 @@
+"""Synthetic raw_capture bundle fixtures with known ground truth."""
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+import xml.etree.ElementTree as ET
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+import yaml
+
+from g1_scene_reconstructor.kinematics import BUILTIN_G1_JOINTS, UrdfJointSpec
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_URDF_PATH = (
+    REPO_ROOT / "assets" / "g1_description" / "g1_29dof_with_hand_rev_1_0.urdf"
+)
+
+
+@dataclass
+class SyntheticGroundTruth:
+    """Ground-truth poses and dimensions for a synthetic workstation capture."""
+
+    T_world_pelvis: np.ndarray
+    belt_center_world: np.ndarray
+    belt_top_z_world: float
+    belt_length_x: float
+    belt_width_y: float
+    belt_yaw_rad: float
+    belt_rgb: Tuple[int, int, int]
+    shoulder_self_return_points_pelvis: np.ndarray
+    torso_arm_self_return_points_pelvis: np.ndarray
+    floor_points_world: np.ndarray
+    belt_points_world: np.ndarray
+
+
+def _make_tf(rot: np.ndarray, trans: np.ndarray) -> np.ndarray:
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rot
+    mat[:3, 3] = trans
+    return mat
+
+
+def _invert_tf(mat: np.ndarray) -> np.ndarray:
+    inv = np.eye(4, dtype=np.float64)
+    rot_t = mat[:3, :3].T
+    inv[:3, :3] = rot_t
+    inv[:3, 3] = -rot_t @ mat[:3, 3]
+    return inv
+
+
+def _transform_points(pts: np.ndarray, mat: np.ndarray) -> np.ndarray:
+    return (pts @ mat[:3, :3].T + mat[:3, 3]).astype(np.float32)
+
+
+def _parse_urdf_specs(urdf_path: Path) -> List[UrdfJointSpec]:
+    root = ET.parse(urdf_path).getroot()
+    specs: List[UrdfJointSpec] = []
+    for joint_el in root.findall("joint"):
+        parent_el = joint_el.find("parent")
+        child_el = joint_el.find("child")
+        if parent_el is None or child_el is None:
+            continue
+        origin_el = joint_el.find("origin")
+        axis_el = joint_el.find("axis")
+        xyz = (0.0, 0.0, 0.0)
+        rpy = (0.0, 0.0, 0.0)
+        if origin_el is not None:
+            if "xyz" in origin_el.attrib:
+                vals = [float(v) for v in origin_el.attrib["xyz"].split()]
+                xyz = (vals[0], vals[1], vals[2])
+            if "rpy" in origin_el.attrib:
+                vals = [float(v) for v in origin_el.attrib["rpy"].split()]
+                rpy = (vals[0], vals[1], vals[2])
+        axis = (0.0, 0.0, 1.0)
+        if axis_el is not None and "xyz" in axis_el.attrib:
+            vals = [float(v) for v in axis_el.attrib["xyz"].split()]
+            axis = (vals[0], vals[1], vals[2])
+        specs.append(
+            UrdfJointSpec(
+                name=joint_el.attrib["name"],
+                parent=parent_el.attrib["link"],
+                child=child_el.attrib["link"],
+                joint_type=joint_el.attrib.get("type", "fixed"),
+                xyz=xyz,
+                rpy=rpy,
+                axis=axis,
+            )
+        )
+    return specs
+
+
+def _urdf_fk(
+    urdf_path: Optional[Path], joint_positions: Dict[str, float]
+) -> Dict[str, np.ndarray]:
+    """Compute link transforms in pelvis frame from URDF XML or built-in table."""
+    if urdf_path is not None and urdf_path.is_file():
+        specs = _parse_urdf_specs(urdf_path)
+    else:
+        specs = list(BUILTIN_G1_JOINTS)
+
+    specs_by_parent: Dict[str, List[UrdfJointSpec]] = {}
+    for spec in specs:
+        specs_by_parent.setdefault(spec.parent, []).append(spec)
+
+    transforms: Dict[str, np.ndarray] = {"pelvis": np.eye(4, dtype=np.float64)}
+    stack = ["pelvis"]
+    while stack:
+        parent = stack.pop()
+        parent_tf = transforms[parent]
+        for spec in specs_by_parent.get(parent, []):
+            r_origin = Rotation.from_euler("xyz", spec.rpy).as_matrix()
+            t_origin = _make_tf(r_origin, np.asarray(spec.xyz, dtype=np.float64))
+
+            if spec.joint_type in ("revolute", "continuous"):
+                axis = np.asarray(spec.axis, dtype=np.float64)
+                norm = float(np.linalg.norm(axis))
+                if norm > 0.0:
+                    axis = axis / norm
+                angle = float(joint_positions.get(spec.name, 0.0))
+                r_motion = Rotation.from_rotvec(axis * angle).as_matrix()
+                t_motion = _make_tf(r_motion, np.zeros(3, dtype=np.float64))
+            else:
+                t_motion = np.eye(4, dtype=np.float64)
+
+            transforms[spec.child] = parent_tf @ t_origin @ t_motion
+            stack.append(spec.child)
+    return transforms
+
+
+def create_synthetic_raw_capture(
+    output_dir: Path,
+    *,
+    pelvis_pitch_deg: float = 2.5,
+    pelvis_roll_deg: float = -1.5,
+    pelvis_yaw_deg: float = 0.0,
+    belt_center_xy: Tuple[float, float] = (0.65, 0.05),
+    belt_top_z: float = 0.82,
+    belt_length: float = 1.20,
+    belt_width: float = 0.45,
+    belt_yaw_deg: float = 78.0,
+    belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    rgbd_perturbation_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    include_self_returns: bool = True,
+    include_obstacles: bool = True,
+    imu_gravity_override: Optional[Tuple[float, float, float]] = None,
+    urdf_path: Optional[Path] = None,
+    seed: int = 123,
+) -> Tuple[Path, SyntheticGroundTruth]:
+    """Generate a synthetic raw_capture bundle matching extract_capture output."""
+    rng = np.random.default_rng(seed)
+    out = Path(output_dir)
+    (out / "lidar").mkdir(parents=True, exist_ok=True)
+    (out / "rgbd").mkdir(parents=True, exist_ok=True)
+    (out / "imu").mkdir(parents=True, exist_ok=True)
+
+    # Slight standing arm bend + zero legs (legs stand upright on Z=0).
+    joint_positions: Dict[str, float] = {
+        "left_hip_pitch_joint": 0.0,
+        "left_hip_roll_joint": 0.0,
+        "left_hip_yaw_joint": 0.0,
+        "left_knee_joint": 0.0,
+        "left_ankle_pitch_joint": 0.0,
+        "left_ankle_roll_joint": 0.0,
+        "right_hip_pitch_joint": 0.0,
+        "right_hip_roll_joint": 0.0,
+        "right_hip_yaw_joint": 0.0,
+        "right_knee_joint": 0.0,
+        "right_ankle_pitch_joint": 0.0,
+        "right_ankle_roll_joint": 0.0,
+        "waist_yaw_joint": 0.0,
+        "waist_roll_joint": 0.0,
+        "waist_pitch_joint": 0.0,
+        "left_shoulder_pitch_joint": 0.15,
+        "left_shoulder_roll_joint": 0.25,
+        "left_shoulder_yaw_joint": 0.0,
+        "left_elbow_joint": 0.45,
+        "left_wrist_roll_joint": 0.0,
+        "left_wrist_pitch_joint": 0.0,
+        "left_wrist_yaw_joint": 0.0,
+        "right_shoulder_pitch_joint": 0.15,
+        "right_shoulder_roll_joint": -0.25,
+        "right_shoulder_yaw_joint": 0.0,
+        "right_elbow_joint": 0.45,
+        "right_wrist_roll_joint": 0.0,
+        "right_wrist_pitch_joint": 0.0,
+        "right_wrist_yaw_joint": 0.0,
+    }
+
+    effective_urdf = urdf_path if urdf_path is not None else DEFAULT_URDF_PATH
+    link_tfs = _urdf_fk(effective_urdf, joint_positions)
+
+    # Orient pelvis with slight pitch/roll and place feet soles at Z_world = 0.
+    r_wp = Rotation.from_euler(
+        "ZYX", [pelvis_yaw_deg, pelvis_pitch_deg, pelvis_roll_deg], degrees=True
+    ).as_matrix()
+    sole_offset = np.array([0.0, 0.0, -0.035], dtype=np.float64)
+    l_sole_pelvis = link_tfs["left_ankle_roll_link"][:3, :3] @ sole_offset + (
+        link_tfs["left_ankle_roll_link"][:3, 3]
+    )
+    r_sole_pelvis = link_tfs["right_ankle_roll_link"][:3, :3] @ sole_offset + (
+        link_tfs["right_ankle_roll_link"][:3, 3]
+    )
+    mean_sole_z_rot = 0.5 * ((r_wp @ l_sole_pelvis)[2] + (r_wp @ r_sole_pelvis)[2])
+    pelvis_z_world = float(-mean_sole_z_rot)
+    t_world_pelvis = _make_tf(
+        r_wp, np.array([0.0, 0.0, pelvis_z_world], dtype=np.float64)
+    )
+    t_pelvis_world = _invert_tf(t_world_pelvis)
+
+    # 1. Floor points in world (dense grid + minor 1mm noise, Z=0).
+    fx = np.linspace(-1.0, 2.2, 55)
+    fy = np.linspace(-1.4, 1.4, 50)
+    fxx, fyy = np.meshgrid(fx, fy)
+    floor_world = np.column_stack(
+        [
+            fxx.ravel(),
+            fyy.ravel(),
+            rng.normal(0.0, 0.001, size=fxx.size),
+        ]
+    ).astype(np.float32)
+
+    # 2. Rotated conveyor belt top surface in world.
+    belt_yaw_rad = math.radians(belt_yaw_deg)
+    r_belt = Rotation.from_euler("z", belt_yaw_rad).as_matrix()
+    bx = np.linspace(-belt_length / 2.0, belt_length / 2.0, 60)
+    by = np.linspace(-belt_width / 2.0, belt_width / 2.0, 30)
+    bxx, byy = np.meshgrid(bx, by)
+    belt_local = np.column_stack(
+        [
+            bxx.ravel(),
+            byy.ravel(),
+            rng.normal(0.0, 0.001, size=bxx.size),
+        ]
+    )
+    belt_center_world = np.array(
+        [belt_center_xy[0], belt_center_xy[1], belt_top_z], dtype=np.float64
+    )
+    belt_world = (belt_local @ r_belt.T + belt_center_world).astype(np.float32)
+
+    world_clouds = [floor_world, belt_world]
+
+    if include_obstacles:
+        # Side rails (+Y / -Y edges of belt, raised slightly above belt top).
+        rx = np.linspace(-belt_length / 2.0, belt_length / 2.0, 30)
+        rz_rail = np.linspace(0.01, 0.08, 6)
+        rxx, rzz = np.meshgrid(rx, rz_rail)
+        for sign in (-1.0, 1.0):
+            rail_local = np.column_stack(
+                [
+                    rxx.ravel(),
+                    np.full(rxx.size, sign * (belt_width / 2.0 + 0.03)),
+                    rzz.ravel(),
+                ]
+            )
+            world_clouds.append(
+                (rail_local @ r_belt.T + belt_center_world).astype(np.float32)
+            )
+        # Support legs under belt corners.
+        lz = np.linspace(0.05, belt_top_z - 0.05, 16)
+        for sx in (-belt_length / 2.0 + 0.06, belt_length / 2.0 - 0.06):
+            for sy in (-belt_width / 2.0 - 0.02, belt_width / 2.0 + 0.02):
+                leg_local = np.column_stack(
+                    [np.full_like(lz, sx), np.full_like(lz, sy), lz - belt_top_z]
+                )
+                world_clouds.append(
+                    (leg_local @ r_belt.T + belt_center_world).astype(np.float32)
+                )
+        # Overhead crossbar well above belt (z=1.65 m).
+        ox = np.linspace(-0.5, 0.5, 25)
+        oy = np.linspace(-0.03, 0.03, 4)
+        oxx, oyy = np.meshgrid(ox, oy)
+        crossbar_local = np.column_stack(
+            [oxx.ravel(), oyy.ravel(), np.full(oxx.size, 1.65 - belt_top_z)]
+        )
+        world_clouds.append(
+            (crossbar_local @ r_belt.T + belt_center_world).astype(np.float32)
+        )
+
+    lidar_env_pelvis = _transform_points(
+        np.concatenate(world_clouds, axis=0), t_pelvis_world
+    )
+
+    # 3. G1 self-returns in pelvis frame (shoulders + torso + elbows).
+    shoulder_pts_list = []
+    torso_arm_pts_list = []
+    if include_self_returns:
+        for link_name in ("left_shoulder_roll_link", "right_shoulder_roll_link"):
+            tf = link_tfs[link_name]
+            offsets = rng.uniform(-0.025, 0.025, size=(60, 3))
+            shoulder_pts_list.append(_transform_points(offsets, tf))
+        for link_name in ("torso_link", "left_elbow_link", "right_elbow_link"):
+            tf = link_tfs[link_name]
+            center = np.array([0.02, 0.0, 0.12 if link_name == "torso_link" else 0.0])
+            offsets = center + rng.uniform(-0.025, 0.025, size=(40, 3))
+            torso_arm_pts_list.append(_transform_points(offsets, tf))
+
+    shoulder_pts = (
+        np.concatenate(shoulder_pts_list, axis=0)
+        if shoulder_pts_list
+        else np.empty((0, 3), dtype=np.float32)
+    )
+    torso_arm_pts = (
+        np.concatenate(torso_arm_pts_list, axis=0)
+        if torso_arm_pts_list
+        else np.empty((0, 3), dtype=np.float32)
+    )
+
+    all_lidar_pelvis = np.concatenate(
+        [lidar_env_pelvis, shoulder_pts, torso_arm_pts], axis=0
+    ).astype(np.float32)
+    np.save(out / "lidar" / "points_pelvis.npy", all_lidar_pelvis)
+
+    # 4. Synthetic D435i RGB-D frame(s) viewing the belt.
+    # Optical frame relative to d435_link:
+    # +Z_opt = +X_link, +X_opt = -Y_link, +Y_opt = -Z_link
+    r_link_opt = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    t_link_opt = _make_tf(r_link_opt, np.zeros(3, dtype=np.float64))
+    t_pelvis_d435_link = link_tfs["d435_link"]
+    t_pelvis_cam_true = t_pelvis_d435_link @ t_link_opt
+    t_cam_true_world = _invert_tf(t_pelvis_cam_true) @ t_pelvis_world
+
+    # Small perturbation applied to recorded T_pelvis_camera to test ICP alignment.
+    r_pert = Rotation.from_euler(
+        "xyz", rgbd_perturbation_rpy_deg, degrees=True
+    ).as_matrix()
+    t_pert = _make_tf(r_pert, np.array(rgbd_perturbation_xyz, dtype=np.float64))
+    t_pelvis_cam_recorded = t_pert @ t_pelvis_cam_true
+
+    width, height = 848, 480
+    fx_c, fy_c, cx_c, cy_c = 610.0, 610.0, 424.0, 240.0
+    rgb_img = np.full((height, width, 3), 180, dtype=np.uint8)
+    depth_m = np.zeros((height, width), dtype=np.float32)
+
+    # Dense belt grid + side rails for crisp RGB-D back-projection & ICP coverage.
+    bx_d = np.linspace(-belt_length / 2.0, belt_length / 2.0, 90)
+    by_d = np.linspace(-belt_width / 2.0, belt_width / 2.0, 45)
+    bxx_d, byy_d = np.meshgrid(bx_d, by_d)
+    belt_dense_local = np.column_stack(
+        [bxx_d.ravel(), byy_d.ravel(), np.zeros(bxx_d.size)]
+    )
+    belt_dense_world = (belt_dense_local @ r_belt.T + belt_center_world).astype(
+        np.float64
+    )
+    rgbd_world_parts = [belt_dense_world]
+    rgbd_color_parts = [
+        np.tile(np.array(belt_rgb, dtype=np.uint8), (len(belt_dense_world), 1))
+    ]
+    if include_obstacles:
+        rx_d = np.linspace(-belt_length / 2.0, belt_length / 2.0, 50)
+        rz_d = np.linspace(0.01, 0.08, 10)
+        rxx_d, rzz_d = np.meshgrid(rx_d, rz_d)
+        for sign in (-1.0, 1.0):
+            rail_d_local = np.column_stack(
+                [
+                    rxx_d.ravel(),
+                    np.full(rxx_d.size, sign * (belt_width / 2.0 + 0.03)),
+                    rzz_d.ravel(),
+                ]
+            )
+            rail_d_world = (rail_d_local @ r_belt.T + belt_center_world).astype(
+                np.float64
+            )
+            rgbd_world_parts.append(rail_d_world)
+            rgbd_color_parts.append(
+                np.tile(np.array([90, 90, 95], dtype=np.uint8), (len(rail_d_world), 1))
+            )
+
+    rgbd_pts_world = np.concatenate(rgbd_world_parts, axis=0)
+    rgbd_cols_arr = np.concatenate(rgbd_color_parts, axis=0)
+    pts_cam = _transform_points(rgbd_pts_world, t_cam_true_world).astype(np.float64)
+    in_front = pts_cam[:, 2] > 0.15
+    pts_cam = pts_cam[in_front]
+    rgbd_cols_arr = rgbd_cols_arr[in_front]
+    u = np.rint(fx_c * (pts_cam[:, 0] / pts_cam[:, 2]) + cx_c).astype(np.int64)
+    v = np.rint(fy_c * (pts_cam[:, 1] / pts_cam[:, 2]) + cy_c).astype(np.int64)
+    valid = (u >= 1) & (u < width - 1) & (v >= 1) & (v < height - 1)
+    for ui, vi, zi, col_i in zip(
+        u[valid], v[valid], pts_cam[valid, 2], rgbd_cols_arr[valid]
+    ):
+        for dv in (-1, 0, 1):
+            for du in (-1, 0, 1):
+                cur = depth_m[vi + dv, ui + du]
+                if cur == 0.0 or zi < cur:
+                    depth_m[vi + dv, ui + du] = float(zi)
+                    rgb_img[vi + dv, ui + du] = col_i
+
+    # Also inject a few self-returns very close to the camera (<0.25m or shoulder area).
+    np.savez(
+        out / "rgbd" / "frame_0000.npz",
+        rgb=rgb_img,
+        depth_m=depth_m,
+        T_pelvis_camera=t_pelvis_cam_recorded,
+        color_stamp_ns=np.int64(1_700_000_000_000_000_000),
+        depth_stamp_ns=np.int64(1_700_000_000_000_000_000),
+    )
+
+    # 5. IMU gravity direction in pelvis (extract_capture convention: downward vector).
+    if imu_gravity_override is not None:
+        g_vec = np.array(imu_gravity_override, dtype=np.float64)
+        g_vec = g_vec / np.linalg.norm(g_vec)
+    else:
+        g_vec = -(r_wp.T @ np.array([0.0, 0.0, 1.0], dtype=np.float64))
+    accel_pelvis = -9.81 * g_vec
+    np.savez(
+        out / "imu" / "samples.npz",
+        timestamps_ns=np.array([1_700_000_000_000_000_000], dtype=np.int64),
+        linear_acceleration_sensor=accel_pelvis.reshape(1, 3),
+        linear_acceleration_pelvis=accel_pelvis.reshape(1, 3),
+        angular_velocity_sensor=np.zeros((1, 3), dtype=np.float64),
+    )
+
+    # 6. metadata.yaml matching extract_capture.py contract.
+    kinematic_transforms = {
+        frame: link_tfs[frame].tolist()
+        for frame in (
+            "left_ankle_roll_link",
+            "right_ankle_roll_link",
+            "left_ankle_pitch_link",
+            "right_ankle_pitch_link",
+            "torso_link",
+            "d435_link",
+            "mid360_link",
+        )
+        if frame in link_tfs
+    }
+    kinematic_transforms["d435_color_optical_frame"] = t_pelvis_cam_recorded.tolist()
+
+    joint_names = list(joint_positions.keys())
+    median_positions = [float(joint_positions[name]) for name in joint_names]
+
+    metadata = {
+        "schema_version": 1,
+        "mode": "static",
+        "scene_name": "synthetic_conveyor",
+        "item_name": None,
+        "root_frame": "pelvis",
+        "depth_source": "aligned",
+        "camera_intrinsics": {
+            "color": {
+                "width": width,
+                "height": height,
+                "fx": fx_c,
+                "fy": fy_c,
+                "cx": cx_c,
+                "cy": cy_c,
+                "K": [fx_c, 0.0, cx_c, 0.0, fy_c, cy_c, 0.0, 0.0, 1.0],
+                "D": [0.0, 0.0, 0.0, 0.0, 0.0],
+                "distortion_model": "plumb_bob",
+                "frame_id": "d435_color_optical_frame",
+            }
+        },
+        "kinematic_transforms": kinematic_transforms,
+        "joint_states": {
+            "sample_count": 5,
+            "names": joint_names,
+            "median_positions": median_positions,
+            "positions_by_name": dict(zip(joint_names, median_positions)),
+        },
+        "imu_summary": {
+            "sample_count": 1,
+            "mean_linear_accel_pelvis": accel_pelvis.tolist(),
+            "gravity_direction_pelvis": g_vec.tolist(),
+        },
+        "lidar_summary": {
+            "frame_count": 1,
+            "point_count": int(len(all_lidar_pelvis)),
+            "has_intensity": False,
+        },
+        "rgbd_summary": {
+            "frame_count": 1,
+            "aligned_depth_msg_count": 1,
+            "raw_depth_msg_count": 0,
+        },
+        "tf_diagnostics": {
+            "tf_clamped_count": 0,
+            "skipped_tf_frames": [],
+        },
+    }
+    with open(out / "metadata.yaml", "w", encoding="utf-8") as handle:
+        yaml.safe_dump(metadata, handle, sort_keys=False)
+
+    gt = SyntheticGroundTruth(
+        T_world_pelvis=t_world_pelvis,
+        belt_center_world=belt_center_world,
+        belt_top_z_world=belt_top_z,
+        belt_length_x=belt_length,
+        belt_width_y=belt_width,
+        belt_yaw_rad=belt_yaw_rad,
+        belt_rgb=belt_rgb,
+        shoulder_self_return_points_pelvis=shoulder_pts,
+        torso_arm_self_return_points_pelvis=torso_arm_pts,
+        floor_points_world=floor_world,
+        belt_points_world=belt_world,
+    )
+    return out, gt

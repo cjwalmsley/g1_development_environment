@@ -1,0 +1,155 @@
+"""On-disk bundle loaders and YAML/PLY serialization helpers."""
+
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+import open3d as o3d
+import yaml
+
+from g1_scene_reconstructor.types import (
+    CameraIntrinsics,
+    RawCapture,
+    RgbdFrame,
+    SceneMeta,
+)
+
+SUPPORTED_RAW_CAPTURE_SCHEMA = 1
+
+
+def load_raw_capture(capture_dir: Path | str) -> RawCapture:
+    """Load a ROS-free raw_capture bundle emitted by g1_scene_capture."""
+    root = Path(capture_dir)
+    meta_path = root / "metadata.yaml"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Missing raw_capture metadata.yaml at {meta_path}")
+
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        metadata = yaml.safe_load(handle)
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Invalid metadata.yaml structure in {meta_path}")
+
+    schema_version = int(metadata.get("schema_version", 0))
+    if schema_version != SUPPORTED_RAW_CAPTURE_SCHEMA:
+        raise ValueError(
+            f"Unsupported raw_capture schema_version={schema_version}; "
+            f"expected {SUPPORTED_RAW_CAPTURE_SCHEMA}"
+        )
+
+    root_frame = str(metadata.get("root_frame", ""))
+    if root_frame != "pelvis":
+        raise ValueError(f"raw_capture root_frame must be 'pelvis', got '{root_frame}'")
+
+    lidar_path = root / "lidar" / "points_pelvis.npy"
+    if not lidar_path.is_file():
+        raise FileNotFoundError(f"Missing LiDAR cloud at {lidar_path}")
+    lidar_points = np.load(lidar_path).astype(np.float32)
+    if lidar_points.ndim != 2 or lidar_points.shape[1] != 3:
+        raise ValueError(
+            f"Expected (N, 3) points in {lidar_path}, got {lidar_points.shape}"
+        )
+
+    rgbd_frames: List[RgbdFrame] = []
+    rgbd_dir = root / "rgbd"
+    if rgbd_dir.is_dir():
+        for frame_path in sorted(rgbd_dir.glob("frame_*.npz")):
+            with np.load(frame_path) as data:
+                rgbd_frames.append(
+                    RgbdFrame(
+                        rgb=np.asarray(data["rgb"], dtype=np.uint8),
+                        depth_m=np.asarray(data["depth_m"], dtype=np.float32),
+                        T_pelvis_camera=np.asarray(
+                            data["T_pelvis_camera"], dtype=np.float64
+                        ),
+                        color_stamp_ns=int(data.get("color_stamp_ns", 0)),
+                        depth_stamp_ns=int(data.get("depth_stamp_ns", 0)),
+                    )
+                )
+
+    intrinsics_raw = metadata.get("camera_intrinsics", {})
+    color_intrinsics: Optional[CameraIntrinsics] = None
+    if isinstance(intrinsics_raw, dict) and isinstance(
+        intrinsics_raw.get("color"), dict
+    ):
+        color_intrinsics = CameraIntrinsics.from_dict(intrinsics_raw["color"])
+
+    kinematic_transforms: Dict[str, np.ndarray] = {}
+    raw_kine = metadata.get("kinematic_transforms", {})
+    if isinstance(raw_kine, dict):
+        for frame_name, mat in raw_kine.items():
+            kinematic_transforms[str(frame_name)] = np.asarray(mat, dtype=np.float64)
+
+    positions_by_name: Dict[str, float] = {}
+    joint_states = metadata.get("joint_states", {})
+    if isinstance(joint_states, dict):
+        raw_pos = joint_states.get("positions_by_name", {})
+        if isinstance(raw_pos, dict):
+            positions_by_name = {str(k): float(v) for k, v in raw_pos.items()}
+
+    gravity_dir: Optional[np.ndarray] = None
+    imu_summary = metadata.get("imu_summary", {})
+    if isinstance(imu_summary, dict):
+        raw_g = imu_summary.get("gravity_direction_pelvis")
+        if isinstance(raw_g, list) and len(raw_g) == 3:
+            g_arr = np.asarray(raw_g, dtype=np.float64)
+            norm = float(np.linalg.norm(g_arr))
+            if norm > 1e-9:
+                gravity_dir = g_arr / norm
+
+    return RawCapture(
+        capture_dir=root,
+        schema_version=schema_version,
+        mode=str(metadata.get("mode", "static")),
+        root_frame=root_frame,
+        scene_name=(
+            str(metadata["scene_name"])
+            if metadata.get("scene_name") is not None
+            else None
+        ),
+        item_name=(
+            str(metadata["item_name"])
+            if metadata.get("item_name") is not None
+            else None
+        ),
+        lidar_points_pelvis=lidar_points,
+        rgbd_frames=rgbd_frames,
+        color_intrinsics=color_intrinsics,
+        kinematic_transforms=kinematic_transforms,
+        positions_by_name=positions_by_name,
+        gravity_direction_pelvis=gravity_dir,
+        metadata=metadata,
+    )
+
+
+def save_scene_meta(scene_meta: SceneMeta, path: Path | str) -> Path:
+    """Write canonical SceneMeta to scene_meta.yaml."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(scene_meta.to_dict(), handle, sort_keys=False)
+    return out_path
+
+
+def load_scene_meta(path: Path | str) -> SceneMeta:
+    """Load canonical SceneMeta from scene_meta.yaml."""
+    meta_path = Path(path)
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid scene_meta.yaml at {meta_path}")
+    return SceneMeta.from_dict(data)
+
+
+def save_point_cloud_ply(
+    points: np.ndarray, colors: Optional[np.ndarray], path: Path | str
+) -> Path:
+    """Write an (N, 3) point cloud and optional float [0, 1] RGB colors to PLY."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(np.asarray(points, dtype=np.float64))
+    if colors is not None and len(colors) == len(points):
+        col = np.clip(np.asarray(colors, dtype=np.float64), 0.0, 1.0)
+        pcd.colors = o3d.utility.Vector3dVector(col)
+    o3d.io.write_point_cloud(out_path, pcd)
+    return out_path
