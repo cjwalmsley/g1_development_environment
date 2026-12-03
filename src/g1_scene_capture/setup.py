@@ -33,6 +33,7 @@ setup(
         "console_scripts": [
             "extract_capture = g1_scene_capture.extract_capture:main",
             "export_g1_assets = g1_scene_capture.export_g1_assets:main",
+            "planning_scene_loader = g1_scene_capture.planning_scene_loader:main",
         ],
     },
 )

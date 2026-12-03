@@ -265,6 +265,12 @@ class ConveyorBeltBox:
     belt_speed_mps: float
     inlier_count: int
 
+    def anchored_center_world(self) -> np.ndarray:
+        """Return belt box center in world frame with top anchored at top_z_world."""
+        center = np.asarray(self.T_world_belt[:3, 3], dtype=np.float64).copy()
+        center[2] = float(self.top_z_world) - 0.5 * float(self.size_xyz[2])
+        return center
+
     def world_to_local(self, points_world: np.ndarray) -> np.ndarray:
         """Transform (N, 3) world-frame points into the belt's local frame."""
         pts = np.asarray(points_world, dtype=np.float64)
@@ -547,3 +553,26 @@ class MujocoExportResult:
     camera_name: str
     camera_resolution: Tuple[int, int]
     camera_fovy_deg: float
+
+
+@dataclass
+class MoveItExportConfig:
+    """Parameters for MoveIt 2 PlanningScene YAML and STL bundle export."""
+
+    floor_size_xy_m: Tuple[float, float] = (6.0, 6.0)
+    floor_thickness_m: float = 0.05
+    floor_color_rgba: Tuple[float, float, float, float] = (0.35, 0.42, 0.5, 0.6)
+    belt_color_rgba: Tuple[float, float, float, float] = (0.16, 0.18, 0.22, 1.0)
+    obstacle_color_rgba: Tuple[float, float, float, float] = (0.85, 0.45, 0.2, 0.85)
+
+
+@dataclass
+class MoveItExportResult:
+    """Paths and metadata produced by export_moveit_scene()."""
+
+    scene_dir: Path
+    moveit_dir: Path
+    scene_yaml_path: Path
+    mesh_stl_paths: List[Path]
+    primitive_ids: List[str]
+    mesh_ids: List[str]

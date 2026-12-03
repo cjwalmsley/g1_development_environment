@@ -1,8 +1,48 @@
 """SE(3) math and ROS image decoding helpers for g1_scene_capture."""
 
-from typing import Mapping
+from typing import Mapping, Tuple
 
 import numpy as np
+
+
+def rotation_matrix_to_quaternion_xyzw(
+    rot: np.ndarray,
+) -> Tuple[float, float, float, float]:
+    """Convert a 3x3 rotation matrix into a unit (qx, qy, qz, qw) quaternion."""
+    r = np.asarray(rot, dtype=np.float64)
+    if r.shape != (3, 3):
+        raise ValueError(f"Expected 3x3 rotation matrix, got {r.shape}")
+
+    trace = float(r[0, 0] + r[1, 1] + r[2, 2])
+    if trace > 0.0:
+        s = 2.0 * float(np.sqrt(1.0 + trace))
+        qw = 0.25 * s
+        qx = float(r[2, 1] - r[1, 2]) / s
+        qy = float(r[0, 2] - r[2, 0]) / s
+        qz = float(r[1, 0] - r[0, 1]) / s
+    elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
+        s = 2.0 * float(np.sqrt(1.0 + r[0, 0] - r[1, 1] - r[2, 2]))
+        qw = float(r[2, 1] - r[1, 2]) / s
+        qx = 0.25 * s
+        qy = float(r[0, 1] + r[1, 0]) / s
+        qz = float(r[0, 2] + r[2, 0]) / s
+    elif r[1, 1] > r[2, 2]:
+        s = 2.0 * float(np.sqrt(1.0 + r[1, 1] - r[0, 0] - r[2, 2]))
+        qw = float(r[0, 2] - r[2, 0]) / s
+        qx = float(r[0, 1] + r[1, 0]) / s
+        qy = 0.25 * s
+        qz = float(r[1, 2] + r[2, 1]) / s
+    else:
+        s = 2.0 * float(np.sqrt(1.0 + r[2, 2] - r[0, 0] - r[1, 1]))
+        qw = float(r[1, 0] - r[0, 1]) / s
+        qx = float(r[0, 2] + r[2, 0]) / s
+        qy = float(r[1, 2] + r[2, 1]) / s
+        qz = 0.25 * s
+
+    norm = float(np.sqrt(qx * qx + qy * qy + qz * qz + qw * qw))
+    if norm <= 0.0:
+        return (0.0, 0.0, 0.0, 1.0)
+    return (qx / norm, qy / norm, qz / norm, qw / norm)
 
 
 def transform_stamped_to_matrix(transform_stamped) -> np.ndarray:

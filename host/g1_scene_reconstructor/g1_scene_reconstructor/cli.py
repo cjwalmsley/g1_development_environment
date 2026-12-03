@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 from typing import Optional, Sequence
 
+from g1_scene_reconstructor.moveit_export import export_moveit_scene
 from g1_scene_reconstructor.mujoco_export import D435_CAMERA_NAME, export_mujoco_scene
 from g1_scene_reconstructor.mujoco_runner import run_mujoco_scene
 from g1_scene_reconstructor.pipeline import reconstruct_scene
@@ -245,16 +246,26 @@ def _build_export_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Export a reconstructed scene (and any scene_meta.yaml edits) "
-            "to MuJoCo simulation XML."
+            "to MuJoCo simulation XML and/or MoveIt 2 PlanningScene bundles."
         )
     )
     _add_scene_dir_args(
         parser, "Reconstructed scene directory containing scene_meta.yaml"
     )
     parser.add_argument(
+        "--target",
+        choices=("all", "mujoco", "moveit"),
+        default="all",
+        help="Export target(s) to generate (default: all)",
+    )
+    parser.add_argument(
         "--output",
         default=None,
-        help="Optional output directory override (default: <scene>/mujoco)",
+        help=(
+            "Optional output directory override (default: <scene>/mujoco and "
+            "<scene>/moveit; when --target all, writes <output>/mujoco and "
+            "<output>/moveit)"
+        ),
     )
     parser.add_argument(
         "--g1-mjcf",
@@ -270,27 +281,48 @@ def _build_export_parser() -> argparse.ArgumentParser:
 
 
 def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
-    """Run the simulation scene export CLI."""
+    """Run the simulation and/or MoveIt 2 scene export CLI."""
     parser = _build_export_parser()
     args = parser.parse_args(argv)
     scene_dir = _resolve_scene_dir_arg(parser, args, "a reconstructed scene directory")
 
-    result = export_mujoco_scene(
-        scene_dir,
-        output_dir=args.output,
-        g1_mjcf_path=args.g1_mjcf,
-        urdf_path=args.urdf,
-    )
-    print(
-        f"Exported MuJoCo scene -> {result.scene_xml_path}\n"
-        f"  robot_xml: {result.robot_xml_path}\n"
-        f"  actuated_joints: {len(result.actuated_joint_names)}, "
-        f"fixed_leg_joints: {len(result.fixed_leg_joint_names)}\n"
-        f"  collision_hulls: {result.collision_hull_count}, "
-        f"visual_obstacles: {result.has_visual_obstacles}\n"
-        f"  camera: {result.camera_name} {result.camera_resolution[0]}x"
-        f"{result.camera_resolution[1]} (fovy={result.camera_fovy_deg:.2f} deg)"
-    )
+    target = str(args.target)
+    if target in ("all", "mujoco"):
+        mujoco_out = (
+            Path(args.output) / "mujoco"
+            if args.output is not None and target == "all"
+            else args.output
+        )
+        result = export_mujoco_scene(
+            scene_dir,
+            output_dir=mujoco_out,
+            g1_mjcf_path=args.g1_mjcf,
+            urdf_path=args.urdf,
+        )
+        print(
+            f"Exported MuJoCo scene -> {result.scene_xml_path}\n"
+            f"  robot_xml: {result.robot_xml_path}\n"
+            f"  actuated_joints: {len(result.actuated_joint_names)}, "
+            f"fixed_leg_joints: {len(result.fixed_leg_joint_names)}\n"
+            f"  collision_hulls: {result.collision_hull_count}, "
+            f"visual_obstacles: {result.has_visual_obstacles}\n"
+            f"  camera: {result.camera_name} {result.camera_resolution[0]}x"
+            f"{result.camera_resolution[1]} (fovy={result.camera_fovy_deg:.2f} deg)"
+        )
+
+    if target in ("all", "moveit"):
+        moveit_out = (
+            Path(args.output) / "moveit"
+            if args.output is not None and target == "all"
+            else args.output
+        )
+        moveit_result = export_moveit_scene(scene_dir, output_dir=moveit_out)
+        print(
+            f"Exported MoveIt scene -> {moveit_result.scene_yaml_path}\n"
+            f"  primitives: {len(moveit_result.primitive_ids)} "
+            f"({', '.join(moveit_result.primitive_ids)})\n"
+            f"  collision_stls: {len(moveit_result.mesh_stl_paths)}"
+        )
     return 0
 
 

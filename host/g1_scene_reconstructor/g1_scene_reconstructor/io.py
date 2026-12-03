@@ -210,3 +210,32 @@ def save_obstacle_collision_hulls(
         obj_paths.append(obj_path)
         stl_paths.append(stl_path)
     return obj_paths, stl_paths
+
+
+def resolve_obstacle_asset_paths(
+    scene_dir: Path, scene_meta: SceneMeta
+) -> Tuple[Optional[Path], List[Path]]:
+    """Resolve existing static obstacle visual and collision mesh paths in scene_dir."""
+    vis_path: Optional[Path] = None
+    vis_rel = scene_meta.artifacts.get("static_obstacles_visual_mesh")
+    if isinstance(vis_rel, str) and vis_rel:
+        candidate = scene_dir / vis_rel
+        if candidate.is_file():
+            vis_path = candidate
+
+    col_paths: List[Path] = []
+    for key in (
+        "static_obstacles_collision_meshes_stl",
+        "static_obstacles_collision_meshes_obj",
+    ):
+        raw_list = scene_meta.artifacts.get(key)
+        if isinstance(raw_list, list) and raw_list:
+            resolved = [
+                scene_dir / str(rel)
+                for rel in raw_list
+                if isinstance(rel, str) and (scene_dir / rel).is_file()
+            ]
+            if resolved:
+                col_paths = resolved
+                break
+    return vis_path, col_paths
