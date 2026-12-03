@@ -572,6 +572,9 @@ def test_reconstruct_scene_cli_and_preview_geometries(tmp_path: Path):
     assert meta.workspace_roi.z_max == 1.2
     assert meta.conveyor_belt.belt_speed_mps == 0.18
     assert abs(meta.T_world_pelvis[2, 3] - gt.T_world_pelvis[2, 3]) < 0.010
+    assert isinstance(meta.artifacts.get("static_obstacles_visual_mesh"), str)
+    assert isinstance(meta.artifacts.get("static_obstacles_collision_meshes_obj"), list)
+    assert isinstance(meta.artifacts.get("static_obstacles_collision_meshes_stl"), list)
 
     geoms = build_preview_geometries(scene_dir, show_roi=True, show_skeleton=True)
     assert isinstance(geoms.fused_cloud, o3d.geometry.PointCloud)
@@ -584,9 +587,11 @@ def test_reconstruct_scene_cli_and_preview_geometries(tmp_path: Path):
         geoms.conveyor_belt_box.center, meta.conveyor_belt.T_world_belt[:3, 3]
     )
     assert isinstance(geoms.belt_travel_arrow, o3d.geometry.TriangleMesh)
+    assert isinstance(geoms.obstacle_mesh, o3d.geometry.TriangleMesh)
+    assert len(geoms.obstacle_mesh.triangles) > 0
     assert geoms.roi_box is not None
     assert geoms.robot_skeleton is not None
-    assert len(geoms.as_list()) >= 7
+    assert len(geoms.as_list()) >= 8
 
     assert preview_scene_main(["--scene", str(scene_dir), "--headless"]) == 0
 

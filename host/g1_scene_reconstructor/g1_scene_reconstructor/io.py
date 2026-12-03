@@ -1,10 +1,11 @@
 """On-disk bundle loaders and YAML/PLY serialization helpers."""
 
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import open3d as o3d
+import trimesh
 import yaml
 
 from g1_scene_reconstructor.types import (
@@ -15,6 +16,8 @@ from g1_scene_reconstructor.types import (
 )
 
 SUPPORTED_RAW_CAPTURE_SCHEMA = 1
+OBSTACLE_VISUAL_REL_PATH = Path("meshes") / "static_obstacles_visual.obj"
+OBSTACLE_COLLISION_REL_DIR = Path("meshes") / "collision"
 
 
 def load_raw_capture(capture_dir: Path | str) -> RawCapture:
@@ -153,3 +156,57 @@ def save_point_cloud_ply(
         pcd.colors = o3d.utility.Vector3dVector(col)
     o3d.io.write_point_cloud(out_path, pcd)
     return out_path
+
+
+def cleanup_obstacle_mesh_outputs(output_dir: Path | str) -> None:
+    """Remove stale obstacle visual and collision files under output_dir."""
+    out_dir = Path(output_dir)
+    visual_path = out_dir / OBSTACLE_VISUAL_REL_PATH
+    collision_dir = out_dir / OBSTACLE_COLLISION_REL_DIR
+    if visual_path.is_file():
+        visual_path.unlink()
+    if collision_dir.is_dir():
+        for stale in collision_dir.glob("static_obstacle_hull_*"):
+            if stale.is_file():
+                stale.unlink()
+
+
+def save_obstacle_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) -> Path:
+    """Write colored visual OBJ without triggering Open3D triangle-normal warnings."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    export_mesh = o3d.geometry.TriangleMesh(mesh)
+    export_mesh.triangle_normals = o3d.utility.Vector3dVector([])
+    if len(export_mesh.vertices) > 0 and not export_mesh.has_vertex_normals():
+        export_mesh.compute_vertex_normals()
+    o3d.io.write_triangle_mesh(
+        out_path,
+        export_mesh,
+        write_ascii=True,
+        write_vertex_normals=True,
+        write_vertex_colors=True,
+        write_triangle_uvs=False,
+    )
+    return out_path
+
+
+def save_obstacle_collision_hulls(
+    hulls: Sequence[trimesh.Trimesh], collision_dir: Path | str
+) -> Tuple[List[Path], List[Path]]:
+    """Export convex collision hulls in both OBJ and STL formats."""
+    col_dir = Path(collision_dir)
+    obj_paths: List[Path] = []
+    stl_paths: List[Path] = []
+    if not hulls:
+        return obj_paths, stl_paths
+
+    col_dir.mkdir(parents=True, exist_ok=True)
+    for idx, hull in enumerate(hulls):
+        stem = f"static_obstacle_hull_{idx:03d}"
+        obj_path = col_dir / f"{stem}.obj"
+        stl_path = col_dir / f"{stem}.stl"
+        hull.export(str(obj_path))
+        hull.export(str(stl_path))
+        obj_paths.append(obj_path)
+        stl_paths.append(stl_path)
+    return obj_paths, stl_paths

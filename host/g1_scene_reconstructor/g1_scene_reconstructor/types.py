@@ -215,11 +215,12 @@ class FloorModel:
     inlier_count: int
     imu_gravity_angle_deg: Optional[float]
     mean_ankle_sole_error_m: Optional[float]
+    z_height: float = 0.0
 
     def to_dict(self) -> Dict[str, object]:
         """Serialize floor metadata to a YAML-friendly dict."""
         return {
-            "z_height": 0.0,
+            "z_height": float(self.z_height),
             "pelvis_height_m": float(self.pelvis_height_m),
             "plane_normal_pelvis": [float(v) for v in self.plane_normal_pelvis],
             "plane_d_pelvis": float(self.plane_d_pelvis),
@@ -263,6 +264,35 @@ class ConveyorBeltBox:
     belt_travel_axis: List[float]
     belt_speed_mps: float
     inlier_count: int
+
+    def world_to_local(self, points_world: np.ndarray) -> np.ndarray:
+        """Transform (N, 3) world-frame points into the belt's local frame."""
+        pts = np.asarray(points_world, dtype=np.float64)
+        if len(pts) == 0:
+            return np.empty((0, 3), dtype=np.float64)
+        t_wb = np.asarray(self.T_world_belt, dtype=np.float64)
+        return np.asarray((pts - t_wb[:3, 3]) @ t_wb[:3, :3], dtype=np.float64)
+
+    def contains_points(
+        self,
+        points_world: np.ndarray,
+        *,
+        xy_margin_m: float = 0.0,
+        z_bottom_margin_m: float = 0.0,
+        z_top_margin_m: float = 0.0,
+    ) -> np.ndarray:
+        """Return a boolean mask for world points inside the belt box (with margins)."""
+        local_pts = self.world_to_local(points_world)
+        if len(local_pts) == 0:
+            return np.zeros((0,), dtype=bool)
+        sx, sy, sz = self.size_xyz
+        mask = (
+            (np.abs(local_pts[:, 0]) <= 0.5 * float(sx) + float(xy_margin_m))
+            & (np.abs(local_pts[:, 1]) <= 0.5 * float(sy) + float(xy_margin_m))
+            & (local_pts[:, 2] >= -0.5 * float(sz) - float(z_bottom_margin_m))
+            & (local_pts[:, 2] <= 0.5 * float(sz) + float(z_top_margin_m))
+        )
+        return np.asarray(mask, dtype=bool)
 
     def to_dict(self) -> Dict[str, object]:
         """Serialize belt pose, dimensions, and editable motion parameters."""
@@ -369,6 +399,85 @@ class SceneMeta:
 
 
 @dataclass
+class ObstacleMeshConfig:
+    """Parameters for static obstacle surface meshing and CoACD decomposition."""
+
+    enabled: bool = True
+    floor_margin_m: float = 0.025
+    belt_xy_margin_m: float = 0.01
+    belt_z_top_margin_m: float = 0.015
+    belt_z_bottom_margin_m: float = 0.01
+    max_range_m: Optional[float] = 4.0
+    dbscan_eps_m: float = 0.08
+    dbscan_min_points: int = 5
+    voxel_size_m: float = 0.025
+    fill_interior_holes: bool = True
+    max_fill_grid_cells: int = 4_000_000
+    visual_target_triangles: int = 4000
+    visual_decimation_ratio: float = 0.5
+    visual_min_triangles: int = 200
+    coacd_input_max_triangles: int = 4000
+    coacd_threshold: float = 0.06
+    coacd_max_convex_hull_per_cluster: int = 16
+    coacd_preprocess_resolution: int = 40
+    coacd_max_ch_vertex: int = 256
+    coacd_seed: int = 42
+    min_hull_volume_m3: float = 1e-7
+
+
+@dataclass
+class ObstacleCloud:
+    """Remaining static obstacle points in world frame after primitive subtraction."""
+
+    points_world: np.ndarray
+    colors: np.ndarray
+    removed_floor_count: int
+    removed_belt_count: int
+    removed_out_of_range_count: int
+
+    @classmethod
+    def empty(cls) -> "ObstacleCloud":
+        """Construct an empty ObstacleCloud with zero removed counts."""
+        return cls(
+            points_world=np.empty((0, 3), dtype=np.float32),
+            colors=np.empty((0, 3), dtype=np.float64),
+            removed_floor_count=0,
+            removed_belt_count=0,
+            removed_out_of_range_count=0,
+        )
+
+
+@dataclass
+class StaticObstacleMeshResult:
+    """Exported visual and CoACD collision meshes for static obstacles."""
+
+    obstacle_cloud: ObstacleCloud
+    visual_mesh_path: Optional[Path]
+    collision_obj_paths: List[Path]
+    collision_stl_paths: List[Path]
+    cluster_count: int
+    raw_visual_triangle_count: int
+    visual_triangle_count: int
+    collision_hull_count: int
+
+    @classmethod
+    def empty(
+        cls, obstacle_cloud: Optional[ObstacleCloud] = None
+    ) -> "StaticObstacleMeshResult":
+        """Construct an empty StaticObstacleMeshResult with no exported meshes."""
+        return cls(
+            obstacle_cloud=obstacle_cloud or ObstacleCloud.empty(),
+            visual_mesh_path=None,
+            collision_obj_paths=[],
+            collision_stl_paths=[],
+            cluster_count=0,
+            raw_visual_triangle_count=0,
+            visual_triangle_count=0,
+            collision_hull_count=0,
+        )
+
+
+@dataclass
 class ReconstructionConfig:
     """Top-level configuration for stateless host scene reconstruction."""
 
@@ -377,6 +486,7 @@ class ReconstructionConfig:
     fusion: FusionConfig = field(default_factory=FusionConfig)
     floor: FloorConfig = field(default_factory=FloorConfig)
     conveyor: ConveyorFitConfig = field(default_factory=ConveyorFitConfig)
+    obstacles: ObstacleMeshConfig = field(default_factory=ObstacleMeshConfig)
 
 
 @dataclass
@@ -391,3 +501,6 @@ class ReconstructionResult:
     floor_model: FloorModel
     fused_points_world: np.ndarray
     fused_colors: np.ndarray
+    obstacle_meshes: StaticObstacleMeshResult = field(
+        default_factory=StaticObstacleMeshResult.empty
+    )

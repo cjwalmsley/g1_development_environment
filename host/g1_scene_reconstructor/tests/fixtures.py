@@ -11,6 +11,7 @@ from scipy.spatial.transform import Rotation
 import yaml
 
 from g1_scene_reconstructor.kinematics import BUILTIN_G1_JOINTS, UrdfJointSpec
+from g1_scene_reconstructor.types import ConveyorBeltBox
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_URDF_PATH = (
@@ -33,6 +34,139 @@ class SyntheticGroundTruth:
     torso_arm_self_return_points_pelvis: np.ndarray
     floor_points_world: np.ndarray
     belt_points_world: np.ndarray
+    crossbar_points_world: Optional[np.ndarray] = None
+    side_rail_points_world: Optional[np.ndarray] = None
+    cabinet_points_world: Optional[np.ndarray] = None
+
+
+@dataclass
+class SyntheticBeltSpec:
+    """Ground-truth conveyor belt pose and dimensions for synthetic fixtures."""
+
+    center_world: np.ndarray
+    length: float
+    width: float
+    top_z: float
+    rotation: np.ndarray
+    thickness: float = 0.05
+
+    def to_conveyor_belt_box(self, inlier_count: int = 100) -> ConveyorBeltBox:
+        """Build a ConveyorBeltBox matching this synthetic belt specification."""
+        t_world_belt = np.eye(4, dtype=np.float64)
+        t_world_belt[:3, :3] = self.rotation
+        t_world_belt[:3, 3] = np.array(
+            [
+                float(self.center_world[0]),
+                float(self.center_world[1]),
+                float(self.top_z) - 0.5 * float(self.thickness),
+            ],
+            dtype=np.float64,
+        )
+        return ConveyorBeltBox(
+            T_world_belt=t_world_belt,
+            size_xyz=(float(self.length), float(self.width), float(self.thickness)),
+            top_z_world=float(self.top_z),
+            belt_travel_axis=[
+                float(self.rotation[0, 0]),
+                float(self.rotation[1, 0]),
+                0.0,
+            ],
+            belt_speed_mps=0.10,
+            inlier_count=int(inlier_count),
+        )
+
+
+def _sample_box_surface(
+    center: Tuple[float, float, float],
+    size: Tuple[float, float, float],
+    step: float = 0.015,
+) -> np.ndarray:
+    """Sample a uniform 3D surface grid on an axis-aligned box."""
+    cx, cy, cz = center
+    sx, sy, sz = size
+    nx = max(2, int(math.ceil(sx / step)) + 1)
+    ny = max(2, int(math.ceil(sy / step)) + 1)
+    nz = max(2, int(math.ceil(sz / step)) + 1)
+    xs = np.linspace(cx - 0.5 * sx, cx + 0.5 * sx, nx)
+    ys = np.linspace(cy - 0.5 * sy, cy + 0.5 * sy, ny)
+    zs = np.linspace(cz - 0.5 * sz, cz + 0.5 * sz, nz)
+
+    faces = []
+    for z in (zs[0], zs[-1]):
+        xx, yy = np.meshgrid(xs, ys)
+        faces.append(np.column_stack([xx.ravel(), yy.ravel(), np.full(xx.size, z)]))
+    for y in (ys[0], ys[-1]):
+        xx, zz = np.meshgrid(xs, zs)
+        faces.append(np.column_stack([xx.ravel(), np.full(xx.size, y), zz.ravel()]))
+    for x in (xs[0], xs[-1]):
+        yy, zz = np.meshgrid(ys, zs)
+        faces.append(np.column_stack([np.full(yy.size, x), yy.ravel(), zz.ravel()]))
+    return np.vstack(faces).astype(np.float64)
+
+
+def build_volumetric_conveyor_obstacles(
+    belt: SyntheticBeltSpec,
+    *,
+    cabinet_center: Tuple[float, float, float] = (1.55, -0.75, 0.48),
+) -> Dict[str, np.ndarray]:
+    """Generate volumetric 3D frame, rails, gantry, crossbar, and cabinet points."""
+    r_belt = belt.rotation
+    belt_center_world = belt.center_world
+    belt_length = belt.length
+    belt_width = belt.width
+    belt_top_z = belt.top_z
+
+    rail_y = 0.5 * belt_width + 0.04
+    rails_local = np.vstack(
+        [
+            _sample_box_surface((0.0, rail_y, 0.055), (belt_length, 0.03, 0.07)),
+            _sample_box_surface((0.0, -rail_y, 0.055), (belt_length, 0.03, 0.07)),
+        ]
+    )
+    rails_world = (rails_local @ r_belt.T + belt_center_world).astype(np.float32)
+
+    leg_parts = []
+    leg_z_center = -0.5 * belt_top_z + 0.02
+    leg_height = max(0.20, belt_top_z - 0.08)
+    for sx in (-0.5 * belt_length + 0.08, 0.5 * belt_length - 0.08):
+        for sy in (-rail_y, rail_y):
+            leg_parts.append(
+                _sample_box_surface((sx, sy, leg_z_center), (0.04, 0.04, leg_height))
+            )
+    legs_world = (np.vstack(leg_parts) @ r_belt.T + belt_center_world).astype(
+        np.float32
+    )
+
+    gantry_height = 1.65 - belt_top_z
+    gantry_z_center = 0.5 * gantry_height + 0.05
+    posts_local = np.vstack(
+        [
+            _sample_box_surface(
+                (0.0, rail_y, gantry_z_center), (0.04, 0.04, gantry_height)
+            ),
+            _sample_box_surface(
+                (0.0, -rail_y, gantry_z_center), (0.04, 0.04, gantry_height)
+            ),
+        ]
+    )
+    posts_world = (posts_local @ r_belt.T + belt_center_world).astype(np.float32)
+
+    crossbar_local = _sample_box_surface(
+        (0.0, 0.0, 1.65 - belt_top_z), (0.05, belt_width + 0.12, 0.05)
+    )
+    crossbar_world = (crossbar_local @ r_belt.T + belt_center_world).astype(np.float32)
+
+    cabinet_world = _sample_box_surface(
+        cabinet_center, (0.35, 0.35, 0.85), step=0.025
+    ).astype(np.float32)
+
+    return {
+        "rails": rails_world,
+        "legs": legs_world,
+        "posts": posts_world,
+        "crossbar": crossbar_world,
+        "cabinet": cabinet_world,
+    }
 
 
 def _make_tf(rot: np.ndarray, trans: np.ndarray) -> np.ndarray:
@@ -145,6 +279,7 @@ def create_synthetic_raw_capture(
     rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     include_self_returns: bool = True,
     include_obstacles: bool = True,
+    volumetric_obstacles: bool = False,
     imu_gravity_override: Optional[Tuple[float, float, float]] = None,
     urdf_path: Optional[Path] = None,
     seed: int = 123,
@@ -241,12 +376,37 @@ def create_synthetic_raw_capture(
     belt_world = (belt_local @ r_belt.T + belt_center_world).astype(np.float32)
 
     world_clouds = [floor_world, belt_world]
+    crossbar_pts_world: Optional[np.ndarray] = None
+    rail_pts_world: Optional[np.ndarray] = None
+    cabinet_pts_world: Optional[np.ndarray] = None
 
-    if include_obstacles:
+    if include_obstacles and volumetric_obstacles:
+        belt_spec = SyntheticBeltSpec(
+            center_world=belt_center_world,
+            length=belt_length,
+            width=belt_width,
+            top_z=belt_top_z,
+            rotation=r_belt,
+        )
+        vol_parts = build_volumetric_conveyor_obstacles(belt_spec)
+        rail_pts_world = vol_parts["rails"]
+        crossbar_pts_world = vol_parts["crossbar"]
+        cabinet_pts_world = vol_parts["cabinet"]
+        world_clouds.extend(
+            [
+                vol_parts["rails"],
+                vol_parts["legs"],
+                vol_parts["posts"],
+                vol_parts["crossbar"],
+                vol_parts["cabinet"],
+            ]
+        )
+    elif include_obstacles:
         # Side rails (+Y / -Y edges of belt, raised slightly above belt top).
         rx = np.linspace(-belt_length / 2.0, belt_length / 2.0, 30)
         rz_rail = np.linspace(0.01, 0.08, 6)
         rxx, rzz = np.meshgrid(rx, rz_rail)
+        rail_list = []
         for sign in (-1.0, 1.0):
             rail_local = np.column_stack(
                 [
@@ -255,9 +415,10 @@ def create_synthetic_raw_capture(
                     rzz.ravel(),
                 ]
             )
-            world_clouds.append(
-                (rail_local @ r_belt.T + belt_center_world).astype(np.float32)
-            )
+            rail_w = (rail_local @ r_belt.T + belt_center_world).astype(np.float32)
+            rail_list.append(rail_w)
+            world_clouds.append(rail_w)
+        rail_pts_world = np.vstack(rail_list)
         # Support legs under belt corners.
         lz = np.linspace(0.05, belt_top_z - 0.05, 16)
         for sx in (-belt_length / 2.0 + 0.06, belt_length / 2.0 - 0.06):
@@ -275,9 +436,10 @@ def create_synthetic_raw_capture(
         crossbar_local = np.column_stack(
             [oxx.ravel(), oyy.ravel(), np.full(oxx.size, 1.65 - belt_top_z)]
         )
-        world_clouds.append(
-            (crossbar_local @ r_belt.T + belt_center_world).astype(np.float32)
+        crossbar_pts_world = (crossbar_local @ r_belt.T + belt_center_world).astype(
+            np.float32
         )
+        world_clouds.append(crossbar_pts_world)
 
     lidar_env_pelvis = _transform_points(
         np.concatenate(world_clouds, axis=0), t_pelvis_world
@@ -501,5 +663,8 @@ def create_synthetic_raw_capture(
         torso_arm_self_return_points_pelvis=torso_arm_pts,
         floor_points_world=floor_world,
         belt_points_world=belt_world,
+        crossbar_points_world=crossbar_pts_world,
+        side_rail_points_world=rail_pts_world,
+        cabinet_points_world=cabinet_pts_world,
     )
     return out, gt
