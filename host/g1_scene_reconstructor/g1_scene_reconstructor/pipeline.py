@@ -17,7 +17,6 @@ from g1_scene_reconstructor.io import (
 from g1_scene_reconstructor.kinematics import compute_g1_link_transforms
 from g1_scene_reconstructor.obstacle_mesh import reconstruct_static_obstacles
 from g1_scene_reconstructor.types import (
-    ObstacleCloud,
     ReconstructionConfig,
     ReconstructionResult,
     SceneMeta,
@@ -72,8 +71,6 @@ def reconstruct_scene(
         fused_pts_world, fused.fused_colors, out_dir / "fused_world.ply"
     )
     floor_dict = floor_model.to_dict()
-    raw_floor_z = floor_dict.get("z_height", 0.0)
-    floor_z = float(raw_floor_z) if isinstance(raw_floor_z, (int, float)) else 0.0
 
     if cfg.obstacles.enabled:
         obstacle_meshes = reconstruct_static_obstacles(
@@ -81,26 +78,11 @@ def reconstruct_scene(
             fused.fused_colors,
             belt_box,
             out_dir,
-            floor_z=floor_z,
+            floor_z=floor_model.z_height,
             config=cfg.obstacles,
         )
     else:
-        obstacle_meshes = StaticObstacleMeshResult(
-            obstacle_cloud=ObstacleCloud(
-                points_world=np.empty((0, 3), dtype=np.float32),
-                colors=np.empty((0, 3), dtype=np.float64),
-                removed_floor_count=0,
-                removed_belt_count=0,
-                removed_out_of_range_count=0,
-            ),
-            visual_mesh_path=None,
-            collision_obj_paths=[],
-            collision_stl_paths=[],
-            cluster_count=0,
-            raw_visual_triangle_count=0,
-            visual_triangle_count=0,
-            collision_hull_count=0,
-        )
+        obstacle_meshes = StaticObstacleMeshResult.empty()
 
     vis_rel: Optional[str] = (
         obstacle_meshes.visual_mesh_path.relative_to(out_dir).as_posix()

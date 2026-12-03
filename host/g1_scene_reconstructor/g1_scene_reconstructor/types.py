@@ -215,11 +215,12 @@ class FloorModel:
     inlier_count: int
     imu_gravity_angle_deg: Optional[float]
     mean_ankle_sole_error_m: Optional[float]
+    z_height: float = 0.0
 
     def to_dict(self) -> Dict[str, object]:
         """Serialize floor metadata to a YAML-friendly dict."""
         return {
-            "z_height": 0.0,
+            "z_height": float(self.z_height),
             "pelvis_height_m": float(self.pelvis_height_m),
             "plane_normal_pelvis": [float(v) for v in self.plane_normal_pelvis],
             "plane_d_pelvis": float(self.plane_d_pelvis),
@@ -405,6 +406,17 @@ class ObstacleCloud:
     removed_belt_count: int
     removed_out_of_range_count: int
 
+    @classmethod
+    def empty(cls) -> "ObstacleCloud":
+        """Construct an empty ObstacleCloud with zero removed counts."""
+        return cls(
+            points_world=np.empty((0, 3), dtype=np.float32),
+            colors=np.empty((0, 3), dtype=np.float64),
+            removed_floor_count=0,
+            removed_belt_count=0,
+            removed_out_of_range_count=0,
+        )
+
 
 @dataclass
 class StaticObstacleMeshResult:
@@ -418,6 +430,22 @@ class StaticObstacleMeshResult:
     raw_visual_triangle_count: int
     visual_triangle_count: int
     collision_hull_count: int
+
+    @classmethod
+    def empty(
+        cls, obstacle_cloud: Optional[ObstacleCloud] = None
+    ) -> "StaticObstacleMeshResult":
+        """Construct an empty StaticObstacleMeshResult with no exported meshes."""
+        return cls(
+            obstacle_cloud=obstacle_cloud or ObstacleCloud.empty(),
+            visual_mesh_path=None,
+            collision_obj_paths=[],
+            collision_stl_paths=[],
+            cluster_count=0,
+            raw_visual_triangle_count=0,
+            visual_triangle_count=0,
+            collision_hull_count=0,
+        )
 
 
 @dataclass

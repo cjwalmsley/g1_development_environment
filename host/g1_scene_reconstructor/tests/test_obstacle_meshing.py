@@ -38,10 +38,42 @@ def _make_belt_box(
     )
 
 
+def _assert_no_hull_swallows_belt(
+    stl_paths: list[Path],
+    belt_box,
+) -> list[np.ndarray]:
+    """Assert every STL hull is convex, watertight, and disjoint from belt surface."""
+    sx, sy, sz = belt_box.size_xyz
+    bx_p = np.linspace(-0.5 * sx + 0.03, 0.5 * sx - 0.03, 15)
+    by_p = np.linspace(-0.5 * sy + 0.03, 0.5 * sy - 0.03, 9)
+    bxx_p, byy_p = np.meshgrid(bx_p, by_p)
+    probes_local = np.column_stack(
+        [bxx_p.ravel(), byy_p.ravel(), np.full(bxx_p.size, 0.5 * sz)]
+    )
+    belt_probes = (
+        probes_local @ belt_box.T_world_belt[:3, :3].T + belt_box.T_world_belt[:3, 3]
+    )
+
+    hull_equations = []
+    for stl_path in stl_paths:
+        tm = trimesh.load(str(stl_path), force="mesh")
+        assert tm.is_convex
+        assert tm.is_watertight
+        assert tm.volume > 1e-7
+        ch = ConvexHull(tm.vertices)
+        inside = np.all(
+            belt_probes @ ch.equations[:, :3].T + ch.equations[:, 3] <= 1e-6,
+            axis=1,
+        )
+        assert int(np.sum(inside)) == 0
+        hull_equations.append(ch.equations)
+    return hull_equations
+
+
 def test_subtract_fitted_primitives_separates_floor_and_belt_from_obstacles():
     """Primitive subtraction removes floor and belt while keeping frame & cabinet."""
     from g1_scene_reconstructor.obstacle_mesh import subtract_fitted_primitives
-    from g1_scene_reconstructor.types import ConveyorBeltBox, ObstacleMeshConfig
+    from g1_scene_reconstructor.types import ObstacleMeshConfig
 
     belt_center = np.array([0.65, 0.05, 0.82], dtype=np.float64)
     belt_length, belt_width, belt_top_z = 1.20, 0.45, 0.82
@@ -81,17 +113,8 @@ def test_subtract_fitted_primitives_separates_floor_and_belt_from_obstacles():
         ]
     )
     all_cols = np.tile(np.array([0.4, 0.5, 0.6], dtype=np.float64), (len(all_pts), 1))
-
-    t_world_belt = np.eye(4, dtype=np.float64)
-    t_world_belt[:3, :3] = r_belt
-    t_world_belt[:3, 3] = np.array([belt_center[0], belt_center[1], belt_top_z - 0.025])
-    belt_box = ConveyorBeltBox(
-        T_world_belt=t_world_belt,
-        size_xyz=(belt_length, belt_width, 0.05),
-        top_z_world=belt_top_z,
-        belt_travel_axis=[float(r_belt[0, 0]), float(r_belt[1, 0]), 0.0],
-        belt_speed_mps=0.10,
-        inlier_count=len(belt_pts),
+    belt_box = _make_belt_box(
+        belt_center, belt_length, belt_width, belt_top_z, r_belt, len(belt_pts)
     )
 
     obs = subtract_fitted_primitives(
@@ -231,33 +254,17 @@ def test_reconstruct_static_obstacles_emits_colored_visual_and_coacd_hulls(
     assert int(np.sum(in_belt_interior)) == 0
 
     # Check every CoACD collision hull in both OBJ and STL formats.
-    bx_p = np.linspace(-belt_length / 2.0 + 0.03, belt_length / 2.0 - 0.03, 15)
-    by_p = np.linspace(-belt_width / 2.0 + 0.03, belt_width / 2.0 - 0.03, 9)
-    bxx_p, byy_p = np.meshgrid(bx_p, by_p)
-    belt_probes = (
-        np.column_stack([bxx_p.ravel(), byy_p.ravel(), np.zeros(bxx_p.size)]) @ r_belt.T
-        + belt_center
-    )
-
-    hull_equations = []
     for obj_path, stl_path in zip(
         result.collision_obj_paths, result.collision_stl_paths
     ):
         assert obj_path.is_file() and obj_path.suffix == ".obj"
         assert stl_path.is_file() and stl_path.suffix == ".stl"
         tm_obj = trimesh.load(str(obj_path), force="mesh")
-        tm_stl = trimesh.load(str(stl_path), force="mesh")
-        for tm in (tm_obj, tm_stl):
-            assert tm.is_convex
-            assert tm.is_watertight
-            assert tm.volume > 1e-7
-        ch = ConvexHull(tm_stl.vertices)
-        inside = np.all(
-            belt_probes @ ch.equations[:, :3].T + ch.equations[:, 3] <= 1e-6,
-            axis=1,
-        )
-        assert int(np.sum(inside)) == 0
-        hull_equations.append(ch.equations)
+        assert tm_obj.is_convex
+        assert tm_obj.is_watertight
+        assert tm_obj.volume > 1e-7
+
+    hull_equations = _assert_no_hull_swallows_belt(result.collision_stl_paths, belt_box)
 
     # Every ground-truth obstacle member should be covered by the convex hulls.
     for key in ("rails", "legs", "posts", "crossbar", "cabinet"):
@@ -382,27 +389,9 @@ def test_reconstruct_scene_and_preview_include_static_obstacle_meshes(tmp_path: 
     assert float(np.median(rail_dists)) < 0.05
 
     # Belt surface probes must not be swallowed by any exported CoACD collision hull.
-    belt = meta.conveyor_belt
-    sx, sy, _ = belt.size_xyz
-    bx_p = np.linspace(-0.5 * sx + 0.03, 0.5 * sx - 0.03, 15)
-    by_p = np.linspace(-0.5 * sy + 0.03, 0.5 * sy - 0.03, 9)
-    bxx_p, byy_p = np.meshgrid(bx_p, by_p)
-    probes_local = np.column_stack(
-        [bxx_p.ravel(), byy_p.ravel(), np.full(bxx_p.size, 0.5 * belt.size_xyz[2])]
+    _assert_no_hull_swallows_belt(
+        [scene_dir / stl_rel for stl_rel in col_stl_rels], meta.conveyor_belt
     )
-    belt_probes = probes_local @ belt.T_world_belt[:3, :3].T + belt.T_world_belt[:3, 3]
-
-    for stl_rel in col_stl_rels:
-        tm = trimesh.load(str(scene_dir / stl_rel), force="mesh")
-        assert tm.is_convex
-        assert tm.is_watertight
-        assert tm.volume > 1e-7
-        ch = ConvexHull(tm.vertices)
-        inside = np.all(
-            belt_probes @ ch.equations[:, :3].T + ch.equations[:, 3] <= 1e-6,
-            axis=1,
-        )
-        assert int(np.sum(inside)) == 0
 
     # preview-scene loads the reconstructed obstacle mesh alongside floor and belt box.
     geoms = build_preview_geometries(scene_dir)

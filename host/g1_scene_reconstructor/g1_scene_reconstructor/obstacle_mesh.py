@@ -29,6 +29,21 @@ _VOXEL_FACE_DEFS: Tuple[
 )
 
 
+def _normalize_colors(colors: Optional[np.ndarray], count: int) -> np.ndarray:
+    """Return clipped (count, 3) float64 RGB colors with neutral gray fallback."""
+    if colors is not None and len(colors) == count:
+        return np.clip(np.asarray(colors, dtype=np.float64), 0.0, 1.0)
+    return np.full((count, 3), 0.65, dtype=np.float64)
+
+
+def _cleanup_triangle_mesh(mesh: o3d.geometry.TriangleMesh) -> None:
+    """Remove degenerate/duplicate triangles and unreferenced vertices in place."""
+    mesh.remove_degenerate_triangles()
+    mesh.remove_duplicated_triangles()
+    mesh.remove_duplicated_vertices()
+    mesh.remove_unreferenced_vertices()
+
+
 def subtract_fitted_primitives(
     points_world: np.ndarray,
     colors: Optional[np.ndarray],
@@ -41,18 +56,9 @@ def subtract_fitted_primitives(
     cfg = config or ObstacleMeshConfig()
     pts = np.asarray(points_world, dtype=np.float64)
     if len(pts) == 0:
-        return ObstacleCloud(
-            points_world=np.empty((0, 3), dtype=np.float32),
-            colors=np.empty((0, 3), dtype=np.float64),
-            removed_floor_count=0,
-            removed_belt_count=0,
-            removed_out_of_range_count=0,
-        )
+        return ObstacleCloud.empty()
 
-    if colors is not None and len(colors) == len(pts):
-        cols = np.clip(np.asarray(colors, dtype=np.float64), 0.0, 1.0)
-    else:
-        cols = np.full((len(pts), 3), 0.65, dtype=np.float64)
+    cols = _normalize_colors(colors, len(pts))
 
     floor_mask = pts[:, 2] <= float(floor_z) + float(cfg.floor_margin_m)
 
@@ -184,10 +190,7 @@ def _clean_decimated_mesh(
     fallback_colors: np.ndarray,
 ) -> o3d.geometry.TriangleMesh:
     """Clean decimated triangle mesh and ensure valid vertex colors and normals."""
-    mesh.remove_degenerate_triangles()
-    mesh.remove_duplicated_triangles()
-    mesh.remove_duplicated_vertices()
-    mesh.remove_unreferenced_vertices()
+    _cleanup_triangle_mesh(mesh)
 
     verts = np.asarray(mesh.vertices, dtype=np.float64)
     if len(verts) > 0:
@@ -213,10 +216,7 @@ def reconstruct_obstacle_surface_meshes(
     if len(pts) < int(cfg.dbscan_min_points):
         return None, [], 0
 
-    if colors is not None and len(colors) == len(pts):
-        cols = np.clip(np.asarray(colors, dtype=np.float64), 0.0, 1.0)
-    else:
-        cols = np.full((len(pts), 3), 0.65, dtype=np.float64)
+    cols = _normalize_colors(colors, len(pts))
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts)
@@ -297,10 +297,7 @@ def decompose_mesh_coacd(
         work_mesh = mesh.simplify_quadric_decimation(
             target_number_of_triangles=max_tris
         )
-        work_mesh.remove_degenerate_triangles()
-        work_mesh.remove_duplicated_triangles()
-        work_mesh.remove_duplicated_vertices()
-        work_mesh.remove_unreferenced_vertices()
+        _cleanup_triangle_mesh(work_mesh)
         if len(work_mesh.vertices) < 4 or len(work_mesh.triangles) < 4:
             work_mesh = mesh
 
@@ -395,16 +392,7 @@ def reconstruct_static_obstacles(
         config=cfg,
     )
     if visual_mesh is None or not cluster_meshes:
-        return StaticObstacleMeshResult(
-            obstacle_cloud=obstacle_cloud,
-            visual_mesh_path=None,
-            collision_obj_paths=[],
-            collision_stl_paths=[],
-            cluster_count=0,
-            raw_visual_triangle_count=0,
-            visual_triangle_count=0,
-            collision_hull_count=0,
-        )
+        return StaticObstacleMeshResult.empty(obstacle_cloud)
 
     _write_visual_obj(visual_mesh, visual_path)
 
