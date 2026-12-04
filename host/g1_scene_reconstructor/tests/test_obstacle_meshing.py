@@ -168,7 +168,7 @@ def test_subtract_fitted_primitives_separates_floor_and_belt_from_obstacles():
 
 
 def test_subtract_fitted_primitives_strips_sensor_noise_slivers_near_floor_and_belt():
-    """Wider primitive margins strip floor-rim, belt-top, and belt-edge noise slivers."""
+    """Wider primitive margins strip floor-rim, belt-top, and belt-edge slivers."""
     from g1_scene_reconstructor.obstacle_mesh import subtract_fitted_primitives
     from g1_scene_reconstructor.types import ObstacleMeshConfig
 
@@ -312,14 +312,12 @@ def test_reconstruct_obstacle_surface_meshes_drops_floating_noise_shards_and_out
         ],
         dtype=np.float32,
     )
-    floating_shard = (
-        np.array([0.25, -0.25, 1.35], dtype=np.float32)
-        + rng.uniform(-0.02, 0.02, size=(35, 3)).astype(np.float32)
-    )
-    micro_blob = (
-        np.array([0.95, 0.35, 1.25], dtype=np.float32)
-        + rng.uniform(-0.01, 0.01, size=(90, 3)).astype(np.float32)
-    )
+    floating_shard = np.array([0.25, -0.25, 1.35], dtype=np.float32) + rng.uniform(
+        -0.02, 0.02, size=(35, 3)
+    ).astype(np.float32)
+    micro_blob = np.array([0.95, 0.35, 1.25], dtype=np.float32) + rng.uniform(
+        -0.01, 0.01, size=(90, 3)
+    ).astype(np.float32)
     injected_noise = np.vstack([scattered_outliers, floating_shard, micro_blob])
     injected_cols = np.tile(np.array([0.9, 0.9, 0.1]), (len(injected_noise), 1))
 
