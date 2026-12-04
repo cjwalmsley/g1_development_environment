@@ -15,9 +15,9 @@ initial_positions:
   waist_roll_joint: 0.0
   waist_pitch_joint: 0.0
   left_shoulder_pitch_joint: 0.0
-  left_shoulder_roll_joint: 0.2
+  left_shoulder_roll_joint: 0.3
   left_shoulder_yaw_joint: 0.0
-  left_elbow_joint: 0.5
+  left_elbow_joint: 1.25
   left_wrist_roll_joint: 0.0
   left_wrist_pitch_joint: 0.0
   left_wrist_yaw_joint: 0.0
@@ -29,9 +29,9 @@ initial_positions:
   left_hand_index_0_joint: 0.0
   left_hand_index_1_joint: 0.0
   right_shoulder_pitch_joint: 0.0
-  right_shoulder_roll_joint: -0.2
+  right_shoulder_roll_joint: -0.3
   right_shoulder_yaw_joint: 0.0
-  right_elbow_joint: 0.5
+  right_elbow_joint: 1.25
   right_wrist_roll_joint: 0.0
   right_wrist_pitch_joint: 0.0
   right_wrist_yaw_joint: 0.0

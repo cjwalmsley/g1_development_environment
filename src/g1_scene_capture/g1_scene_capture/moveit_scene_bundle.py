@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import Any, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 import yaml
@@ -40,6 +40,23 @@ def _parse_rgba(raw: Any) -> Optional[Tuple[float, float, float, float]]:
     if len(vals) == 3:
         vals.append(1.0)
     return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _parse_standing_joints(raw: Any) -> Dict[str, float]:
+    """Parse an optional mapping of joint names to finite radians."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("standing_joints must be a mapping")
+    parsed: Dict[str, float] = {}
+    for joint_name, raw_val in raw.items():
+        val = float(raw_val)
+        if not math.isfinite(val):
+            raise ValueError(
+                f"standing_joints['{joint_name}'] must contain a finite number"
+            )
+        parsed[str(joint_name)] = val
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -143,6 +160,7 @@ class MoveItSceneBundle:
     T_world_pelvis: np.ndarray
     primitives: Tuple[MoveItBoxPrimitive, ...] = ()
     meshes: Tuple[MoveItMeshAsset, ...] = ()
+    standing_joints: Dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "MoveItSceneBundle":
@@ -159,6 +177,8 @@ class MoveItSceneBundle:
             raise ValueError(
                 f"T_world_pelvis must be a finite 4x4 matrix, got {t_wp.shape}"
             )
+
+        standing_joints = _parse_standing_joints(data.get("standing_joints"))
 
         raw_primitives = data.get("primitives") or []
         if not isinstance(raw_primitives, list):
@@ -178,6 +198,7 @@ class MoveItSceneBundle:
             T_world_pelvis=t_wp,
             primitives=primitives,
             meshes=meshes,
+            standing_joints=standing_joints,
         )
 
 

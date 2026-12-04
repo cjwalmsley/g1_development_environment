@@ -1,5 +1,6 @@
 """MoveIt 2 PlanningScene YAML and STL collision mesh export."""
 
+import math
 from pathlib import Path
 import shutil
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -137,12 +138,22 @@ def _build_moveit_scene_dict(
             }
         )
 
+    standing_joints: Dict[str, float] = {}
+    for joint_name, joint_val in scene_meta.standing_joints.items():
+        val = float(joint_val)
+        if not math.isfinite(val):
+            raise ValueError(
+                f"standing_joints['{joint_name}'] must be finite, got {joint_val}"
+            )
+        standing_joints[str(joint_name)] = val
+
     payload: Dict[str, object] = {
         "schema_version": MOVEIT_SCENE_SCHEMA_VERSION,
         "scene_name": str(scene_meta.scene_name),
         "frame_id": "world",
         "robot_root_frame": "pelvis",
         "T_world_pelvis": [[float(c) for c in row] for row in t_wp],
+        "standing_joints": standing_joints,
         "primitives": primitives,
         "meshes": meshes,
     }

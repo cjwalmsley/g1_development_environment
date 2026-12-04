@@ -133,7 +133,11 @@ def _make_joint_goal_constraints(joint_name, target_position, tolerance=0.01):
 
 
 @contextmanager
-def _launch_move_group_session(domain_id: int, extra_launch_args=()):
+def _launch_move_group_session(
+    domain_id: int,
+    extra_launch_args=(),
+    expected_initial_joint=("left_elbow_joint", 1.25),
+):
     """Launch g1_moveit in an isolated ROS domain and yield connected clients."""
     xml_fd, offline_xml_path = tempfile.mkstemp(prefix="g1_offline_dds_", suffix=".xml")
     os.close(xml_fd)
@@ -239,11 +243,12 @@ def _launch_move_group_session(domain_id: int, extra_launch_args=()):
         )
 
         state_synced = False
+        joint_name, expected_val = expected_initial_joint
         while time.monotonic() < deadline:
             rs = _get_robot_state(node, executor, ps_client, timeout_sec=3.0)
             if (
                 len(rs.joint_state.name) == EXPECTED_JOINT_COUNT
-                and abs(_joint_position(rs, "left_elbow_joint") - 0.5) < 0.05
+                and abs(_joint_position(rs, joint_name) - expected_val) < 0.05
             ):
                 state_synced = True
                 break
@@ -328,7 +333,8 @@ class TestMoveGroupIntegration:
             move_group_session["ps_client"],
         )
         assert len(rs.joint_state.name) == EXPECTED_JOINT_COUNT
-        assert _joint_position(rs, "left_elbow_joint") == pytest.approx(0.5, abs=0.05)
+        assert _joint_position(rs, "left_elbow_joint") == pytest.approx(1.25, abs=0.05)
+        assert _joint_position(rs, "right_elbow_joint") == pytest.approx(1.25, abs=0.05)
 
     def test_ompl_planners_succeed_including_bkpiece(self, move_group_session):
         node = move_group_session["node"]
@@ -492,6 +498,15 @@ class TestMoveGroupWithPlanningScene:
                 [0.0, 0.0, 1.0, 0.77],
                 [0.0, 0.0, 0.0, 1.0],
             ],
+            "standing_joints": {
+                "left_knee_joint": 0.39,
+                "right_knee_joint": 0.45,
+                "waist_yaw_joint": 0.09,
+                "left_shoulder_roll_joint": 0.30,
+                "left_elbow_joint": 1.23,
+                "right_shoulder_roll_joint": -0.30,
+                "right_elbow_joint": 1.29,
+            },
             "primitives": [
                 {
                     "id": "floor",
@@ -506,9 +521,9 @@ class TestMoveGroupWithPlanningScene:
                 {
                     "id": "conveyor_belt",
                     "type": "box",
-                    "dimensions": [0.45, 1.20, 0.05],
+                    "dimensions": [0.28, 1.20, 0.05],
                     "pose": {
-                        "position": [0.70, 0.0, 0.775],
+                        "position": [0.45, 0.0, 0.725],
                         "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
                     },
                     "color_rgba": [0.16, 0.18, 0.22, 1.0],
@@ -536,6 +551,7 @@ class TestMoveGroupWithPlanningScene:
                 "scene:=conveyor_cell",
                 f"scenes_root:={captures_root}",
             ),
+            expected_initial_joint=("left_elbow_joint", 1.23),
         ) as session:
             yield session
 
@@ -582,19 +598,25 @@ class TestMoveGroupWithPlanningScene:
         assert {"floor", "conveyor_belt", "static_obstacle_000"} <= set(co_by_id.keys())
         belt_co = co_by_id["conveyor_belt"]
         assert list(belt_co.primitives[0].dimensions) == pytest.approx(
-            [0.45, 1.20, 0.05], abs=1e-5
+            [0.28, 1.20, 0.05], abs=1e-5
         )
-        # MoveIt stores collision objects in robot model frame (pelvis): 0.775 - 0.77 = 0.005.
+        # MoveIt stores collision objects in robot model frame (pelvis): 0.725 - 0.77 = -0.045.
         assert belt_co.header.frame_id == "pelvis"
         assert [
             belt_co.pose.position.x,
             belt_co.pose.position.y,
             belt_co.pose.position.z,
-        ] == pytest.approx([0.70, 0.0, 0.005], abs=1e-4)
+        ] == pytest.approx([0.45, 0.0, -0.045], abs=1e-4)
         assert len(co_by_id["static_obstacle_000"].meshes[0].triangles) == 4
 
-        # 3. Verify collision-free left_arm planning succeeds with the scene loaded.
+        # 3. Verify scene standing_joints and collision-free left_arm planning from start state.
         rs = _get_robot_state(node, executor, ps_client)
+        assert _joint_position(rs, "left_knee_joint") == pytest.approx(0.39, abs=0.05)
+        assert _joint_position(rs, "right_knee_joint") == pytest.approx(0.45, abs=0.05)
+        assert _joint_position(rs, "waist_yaw_joint") == pytest.approx(0.09, abs=0.05)
+        assert _joint_position(rs, "left_elbow_joint") == pytest.approx(1.23, abs=0.05)
+        assert _joint_position(rs, "right_elbow_joint") == pytest.approx(1.29, abs=0.05)
+
         plan_req = GetMotionPlan.Request()
         mpr = plan_req.motion_plan_request
         mpr.group_name = "left_arm"
@@ -602,7 +624,7 @@ class TestMoveGroupWithPlanningScene:
         mpr.allowed_planning_time = 5.0
         mpr.start_state = rs
         mpr.goal_constraints.append(
-            _make_joint_goal_constraints("left_elbow_joint", 0.8)
+            _make_joint_goal_constraints("left_elbow_joint", 1.0)
         )
         plan_res = _spin_future(
             node, executor, plan_client.call_async(plan_req), timeout_sec=15.0

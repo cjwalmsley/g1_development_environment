@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import xml.etree.ElementTree as ET
 
 import pytest
 import yaml
@@ -418,3 +419,109 @@ class TestMoveItLaunchAndRviz:
 
         assert "CYCLONEDDS_URI" in unset_names
         assert set_vars.get("ROS_LOCALHOST_ONLY") == "1"
+
+    def test_scene_standing_joints_populate_robot_description_initial_values(
+        self, tmp_path
+    ):
+        pose_dir = tmp_path / "cell_pose" / "moveit"
+        pose_dir.mkdir(parents=True)
+        (pose_dir / "scene.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "scene_name": "cell_pose",
+                    "frame_id": "world",
+                    "robot_root_frame": "pelvis",
+                    "T_world_pelvis": [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.76],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    "standing_joints": {
+                        "left_knee_joint": 0.41,
+                        "right_knee_joint": 0.45,
+                        "left_elbow_joint": 1.23,
+                        "right_elbow_joint": 1.29,
+                    },
+                    "primitives": [],
+                    "meshes": [],
+                },
+                sort_keys=False,
+            )
+        )
+
+        legacy_dir = tmp_path / "cell_legacy" / "moveit"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "scene.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "scene_name": "cell_legacy",
+                    "frame_id": "world",
+                    "robot_root_frame": "pelvis",
+                    "T_world_pelvis": [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.76],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    "primitives": [],
+                    "meshes": [],
+                },
+                sort_keys=False,
+            )
+        )
+
+        def eval_initial_values(launch_configs):
+            ld = _load_launch_module().generate_launch_description()
+            nodes = [e for e in ld.entities if isinstance(e, LaunchNode)]
+            rsp_node = next(
+                n for n in nodes if _node_attr(n, "package") == "robot_state_publisher"
+            )
+            raw_params = _node_attr(rsp_node, "parameters") or []
+            ctx = LaunchContext()
+            ctx.launch_configurations.update(launch_configs)
+            urdf_xml = None
+            for entry in raw_params:
+                if not isinstance(entry, dict):
+                    continue
+                for key, val in entry.items():
+                    if _unwrap_text(key) == "robot_description":
+                        urdf_xml = (
+                            val.evaluate(ctx) if hasattr(val, "evaluate") else val
+                        )
+                        break
+            assert isinstance(urdf_xml, str) and "<ros2_control" in urdf_xml
+            root = ET.fromstring(urdf_xml)
+            ros2_ctrl = root.find("ros2_control")
+            assert ros2_ctrl is not None
+            initial_vals = {}
+            for j in ros2_ctrl.findall("joint"):
+                for si in j.findall("state_interface"):
+                    if si.attrib.get("name") == "position":
+                        param = si.find("param[@name='initial_value']")
+                        if param is not None and param.text is not None:
+                            initial_vals[j.attrib["name"]] = float(param.text)
+            return initial_vals
+
+        scene_vals = eval_initial_values(
+            {"scene": "cell_pose", "scenes_root": str(tmp_path)}
+        )
+        assert scene_vals["left_knee_joint"] == pytest.approx(0.41)
+        assert scene_vals["right_knee_joint"] == pytest.approx(0.45)
+        assert scene_vals["left_elbow_joint"] == pytest.approx(1.23)
+        assert scene_vals["right_elbow_joint"] == pytest.approx(1.29)
+        assert scene_vals["left_shoulder_roll_joint"] == pytest.approx(0.3)
+        assert scene_vals["waist_yaw_joint"] == pytest.approx(0.0)
+
+        default_vals = eval_initial_values({"scene": "", "scenes_root": str(tmp_path)})
+        assert default_vals["left_elbow_joint"] == pytest.approx(1.25)
+        assert default_vals["right_elbow_joint"] == pytest.approx(1.25)
+        assert default_vals["left_knee_joint"] == pytest.approx(0.0)
+
+        legacy_vals = eval_initial_values(
+            {"scene": "cell_legacy", "scenes_root": str(tmp_path)}
+        )
+        assert legacy_vals["left_elbow_joint"] == pytest.approx(1.25)
+        assert legacy_vals["left_knee_joint"] == pytest.approx(0.0)

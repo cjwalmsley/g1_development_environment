@@ -440,3 +440,44 @@ class TestMoveItSceneBundleAndStlIo:
             assert faces.shape == (4, 3)
             assert np.all(np.isfinite(verts))
             assert faces.min() == 0 and faces.max() == 3
+
+    def test_load_moveit_scene_bundle_parses_optional_standing_joints(
+        self, tmp_path: Path
+    ):
+        from g1_scene_capture.moveit_scene_bundle import load_moveit_scene_bundle
+
+        captures_root = tmp_path / "captures"
+        moveit_dir, _, _, _ = _create_moveit_bundle_fixture(
+            captures_root, scene_name="joints_cell"
+        )
+        yaml_path = moveit_dir / "scene.yaml"
+        bundle_no_joints = load_moveit_scene_bundle(yaml_path)
+        assert bundle_no_joints.standing_joints == {}
+
+        with open(yaml_path, "r", encoding="utf-8") as handle:
+            raw_bundle = yaml.safe_load(handle)
+
+        raw_bundle["standing_joints"] = {
+            "left_elbow_joint": 1.23,
+            "left_knee_joint": 0.41,
+        }
+        yaml_path.write_text(yaml.safe_dump(raw_bundle, sort_keys=False), encoding="utf-8")
+        bundle_with_joints = load_moveit_scene_bundle(yaml_path)
+        assert bundle_with_joints.standing_joints == {
+            "left_elbow_joint": pytest.approx(1.23),
+            "left_knee_joint": pytest.approx(0.41),
+        }
+
+        bad_type_yaml = tmp_path / "bad_joints_type.yaml"
+        bad_type = dict(raw_bundle)
+        bad_type["standing_joints"] = [1.23, 0.41]
+        bad_type_yaml.write_text(yaml.safe_dump(bad_type), encoding="utf-8")
+        with pytest.raises(ValueError, match="standing_joints"):
+            load_moveit_scene_bundle(bad_type_yaml)
+
+        bad_nan_yaml = tmp_path / "bad_joints_nan.yaml"
+        bad_nan = dict(raw_bundle)
+        bad_nan["standing_joints"] = {"left_elbow_joint": float("nan")}
+        bad_nan_yaml.write_text(yaml.safe_dump(bad_nan), encoding="utf-8")
+        with pytest.raises(ValueError, match="standing_joints"):
+            load_moveit_scene_bundle(bad_nan_yaml)

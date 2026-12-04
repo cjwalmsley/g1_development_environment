@@ -376,3 +376,38 @@ def test_moveit_export_avoids_overwriting_colliding_collision_mesh_stems(
         loaded = trimesh.load(str(out_stl), force="mesh")
         assert isinstance(loaded, trimesh.Trimesh)
         assert np.allclose(loaded.extents, expected_extents, atol=1e-5)
+
+
+def test_moveit_export_includes_standing_joints_and_reflects_overrides(tmp_path: Path):
+    """export_moveit_scene writes standing_joints and reflects scene_meta overrides."""
+    from g1_scene_reconstructor.io import load_scene_meta
+    from g1_scene_reconstructor.moveit_export import export_moveit_scene
+
+    scene_dir = _build_reconstructed_scene(
+        tmp_path, name="joints_export", include_obstacles=False
+    )
+    meta = load_scene_meta(scene_dir / "scene_meta.yaml")
+    export_moveit_scene(scene_dir)
+
+    bundle = _load_moveit_yaml(scene_dir / "moveit" / "scene.yaml")
+    assert "standing_joints" in bundle
+    assert isinstance(bundle["standing_joints"], dict)
+    assert set(bundle["standing_joints"].keys()) == set(meta.standing_joints.keys())
+    for k, v in meta.standing_joints.items():
+        assert float(bundle["standing_joints"][k]) == float(v)
+
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        raw_meta = yaml.safe_load(handle)
+
+    raw_meta["standing_joints"]["left_elbow_joint"] = 1.23
+    raw_meta["standing_joints"]["right_elbow_joint"] = 1.29
+    raw_meta["standing_joints"]["left_knee_joint"] = 0.41
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+
+    export_moveit_scene(scene_dir)
+    updated_bundle = _load_moveit_yaml(scene_dir / "moveit" / "scene.yaml")
+    assert updated_bundle["standing_joints"]["left_elbow_joint"] == 1.23
+    assert updated_bundle["standing_joints"]["right_elbow_joint"] == 1.29
+    assert updated_bundle["standing_joints"]["left_knee_joint"] == 0.41

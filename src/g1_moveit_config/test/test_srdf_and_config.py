@@ -420,3 +420,21 @@ class TestMoveItConfigs:
 
         ctrl_joints = {j.attrib["name"] for j in ros2_ctrl.findall("joint")}
         assert ctrl_joints == set(self.revolute_joints.keys())
+
+    def test_default_home_and_initial_positions_use_hanging_arms(self):
+        init_pos = _load_yaml_file("initial_positions.yaml")["initial_positions"]
+        assert init_pos["left_shoulder_roll_joint"] == pytest.approx(0.3)
+        assert init_pos["right_shoulder_roll_joint"] == pytest.approx(-0.3)
+        assert init_pos["left_elbow_joint"] == pytest.approx(1.25)
+        assert init_pos["right_elbow_joint"] == pytest.approx(1.25)
+
+        srdf = SRDF.from_xml_file(SRDF_PATH)
+        home_states = {gs.group: gs for gs in srdf.group_states if gs.name == "home"}
+        for group_name in ("left_arm", "upper_body"):
+            vals = {j.name: j.value[0] for j in home_states[group_name].joints}
+            assert vals["left_shoulder_roll_joint"] == pytest.approx(0.3)
+            assert vals["left_elbow_joint"] == pytest.approx(1.25)
+        for group_name in ("right_arm", "upper_body"):
+            vals = {j.name: j.value[0] for j in home_states[group_name].joints}
+            assert vals["right_shoulder_roll_joint"] == pytest.approx(-0.3)
+            assert vals["right_elbow_joint"] == pytest.approx(1.25)
