@@ -4,6 +4,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from g1_moveit_config.dds_env import check_cyclonedds_online
+from g1_moveit_config.scene_initial_positions import SceneInitialPositionsSubstitution
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -13,11 +14,13 @@ from launch.actions import (
 )
 from launch.conditions import IfCondition
 from launch.substitutions import (
+    Command,
     EqualsSubstitution,
     LaunchConfiguration,
     NotEqualsSubstitution,
 )
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from moveit_configs_utils import MoveItConfigsBuilder
 
 
@@ -74,12 +77,33 @@ def generate_launch_description():
     scenes_root = LaunchConfiguration("scenes_root")
     rviz_config = LaunchConfiguration("rviz_config")
 
+    initial_positions_sub = SceneInitialPositionsSubstitution(
+        scene,
+        scenes_root,
+        os.path.join(pkg_share, "config", "initial_positions.yaml"),
+    )
+    robot_description_param = {
+        "robot_description": ParameterValue(
+            Command(
+                [
+                    "xacro ",
+                    os.path.join(pkg_share, "config", "g1.urdf.xacro"),
+                    " initial_positions_file:=",
+                    initial_positions_sub,
+                ]
+            ),
+            value_type=str,
+        )
+    }
+    moveit_params = dict(moveit_config.to_dict())
+    moveit_params.pop("robot_description", None)
+
     robot_state_publisher_node = Node(
         package="robot_state_publisher",
         executable="robot_state_publisher",
         name="robot_state_publisher",
         output="screen",
-        parameters=[moveit_config.robot_description],
+        parameters=[robot_description_param],
     )
 
     fallback_world_tf_node = Node(
@@ -155,7 +179,8 @@ def generate_launch_description():
         executable="move_group",
         output="screen",
         parameters=[
-            moveit_config.to_dict(),
+            robot_description_param,
+            moveit_params,
             {
                 "publish_robot_description_semantic": True,
                 "allow_trajectory_execution": allow_trajectory_execution,
@@ -176,7 +201,7 @@ def generate_launch_description():
         condition=IfCondition(use_rviz),
         arguments=["-d", rviz_config],
         parameters=[
-            moveit_config.robot_description,
+            robot_description_param,
             moveit_config.robot_description_semantic,
             moveit_config.planning_pipelines,
             moveit_config.robot_description_kinematics,

@@ -265,6 +265,12 @@ class ConveyorBeltBox:
     belt_speed_mps: float
     inlier_count: int
 
+    def anchored_center_world(self) -> np.ndarray:
+        """Return belt box center in world frame with top anchored at top_z_world."""
+        center = np.asarray(self.T_world_belt[:3, 3], dtype=np.float64).copy()
+        center[2] = float(self.top_z_world) - 0.5 * float(self.size_xyz[2])
+        return center
+
     def world_to_local(self, points_world: np.ndarray) -> np.ndarray:
         """Transform (N, 3) world-frame points into the belt's local frame."""
         pts = np.asarray(points_world, dtype=np.float64)
@@ -403,17 +409,21 @@ class ObstacleMeshConfig:
     """Parameters for static obstacle surface meshing and CoACD decomposition."""
 
     enabled: bool = True
-    floor_margin_m: float = 0.025
-    belt_xy_margin_m: float = 0.01
-    belt_z_top_margin_m: float = 0.015
-    belt_z_bottom_margin_m: float = 0.01
+    floor_margin_m: float = 0.04
+    belt_xy_margin_m: float = 0.015
+    belt_z_top_margin_m: float = 0.03
+    belt_z_bottom_margin_m: float = 0.015
     max_range_m: Optional[float] = 4.0
+    sor_nb_neighbors: int = 20
+    sor_std_ratio: float = 2.5
     dbscan_eps_m: float = 0.08
-    dbscan_min_points: int = 5
+    dbscan_min_points: int = 15
+    min_cluster_points: int = 80
+    min_cluster_voxels: int = 10
     voxel_size_m: float = 0.025
     fill_interior_holes: bool = True
     max_fill_grid_cells: int = 4_000_000
-    visual_target_triangles: int = 4000
+    visual_target_triangles: int = 20000
     visual_decimation_ratio: float = 0.5
     visual_min_triangles: int = 200
     coacd_input_max_triangles: int = 4000
@@ -547,3 +557,26 @@ class MujocoExportResult:
     camera_name: str
     camera_resolution: Tuple[int, int]
     camera_fovy_deg: float
+
+
+@dataclass
+class MoveItExportConfig:
+    """Parameters for MoveIt 2 PlanningScene YAML and STL bundle export."""
+
+    floor_size_xy_m: Tuple[float, float] = (6.0, 6.0)
+    floor_thickness_m: float = 0.05
+    floor_color_rgba: Tuple[float, float, float, float] = (0.35, 0.42, 0.5, 0.6)
+    belt_color_rgba: Tuple[float, float, float, float] = (0.16, 0.18, 0.22, 1.0)
+    obstacle_color_rgba: Tuple[float, float, float, float] = (0.85, 0.45, 0.2, 0.85)
+
+
+@dataclass
+class MoveItExportResult:
+    """Paths and metadata produced by export_moveit_scene()."""
+
+    scene_dir: Path
+    moveit_dir: Path
+    scene_yaml_path: Path
+    mesh_stl_paths: List[Path]
+    primitive_ids: List[str]
+    mesh_ids: List[str]

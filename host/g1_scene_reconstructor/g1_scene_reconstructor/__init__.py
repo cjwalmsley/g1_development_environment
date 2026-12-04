@@ -12,6 +12,7 @@ from g1_scene_reconstructor.io import (
     cleanup_obstacle_mesh_outputs,
     load_raw_capture,
     load_scene_meta,
+    resolve_obstacle_asset_paths,
     save_obstacle_collision_hulls,
     save_obstacle_visual_obj,
     save_point_cloud_ply,
@@ -21,6 +22,7 @@ from g1_scene_reconstructor.kinematics import (
     compute_ankle_sole_points_pelvis,
     compute_g1_link_transforms,
 )
+from g1_scene_reconstructor.moveit_export import export_moveit_scene
 from g1_scene_reconstructor.mujoco_export import export_mujoco_scene
 from g1_scene_reconstructor.mujoco_robot import (
     D435_CAMERA_NAME,
@@ -61,6 +63,8 @@ from g1_scene_reconstructor.types import (
     FusedCloud,
     FusionConfig,
     IcpResult,
+    MoveItExportConfig,
+    MoveItExportResult,
     MujocoExportConfig,
     MujocoExportResult,
     ObstacleCloud,
@@ -89,6 +93,8 @@ __all__ = [
     "FusionConfig",
     "IcpResult",
     "LOWER_BODY_LEG_JOINTS",
+    "MoveItExportConfig",
+    "MoveItExportResult",
     "MujocoExportConfig",
     "MujocoExportResult",
     "MujocoSceneRunner",
@@ -115,6 +121,7 @@ __all__ = [
     "compute_self_exclusion_mask",
     "decompose_mesh_coacd",
     "derive_upper_body_g1_xml",
+    "export_moveit_scene",
     "export_mujoco_scene",
     "filter_g1_self_returns",
     "find_default_g1_mjcf",
@@ -127,6 +134,7 @@ __all__ = [
     "reconstruct_obstacle_surface_meshes",
     "reconstruct_scene",
     "reconstruct_static_obstacles",
+    "resolve_obstacle_asset_paths",
     "run_bounded_point_to_plane_icp",
     "run_mujoco_scene",
     "save_obstacle_collision_hulls",

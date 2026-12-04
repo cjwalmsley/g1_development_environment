@@ -232,13 +232,25 @@ def reconstruct_obstacle_surface_meshes(
     """Cluster obstacle points, build watertight meshes, and decimate visual mesh."""
     cfg = config or ObstacleMeshConfig()
     pts = np.asarray(points_world, dtype=np.float64)
-    if len(pts) < int(cfg.dbscan_min_points):
+    min_required = max(1, int(cfg.dbscan_min_points), int(cfg.min_cluster_points))
+    if len(pts) < min_required:
         return ObstacleSurfaceMeshes.empty()
 
     cols = _normalize_colors(colors, len(pts))
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts)
+    if int(cfg.sor_nb_neighbors) > 0 and len(pts) > int(cfg.sor_nb_neighbors):
+        pcd, inlier_indices = pcd.remove_statistical_outlier(
+            nb_neighbors=int(cfg.sor_nb_neighbors),
+            std_ratio=float(cfg.sor_std_ratio),
+        )
+        idx_arr = np.asarray(inlier_indices, dtype=np.int64)
+        pts = pts[idx_arr]
+        cols = cols[idx_arr]
+        if len(pts) < min_required:
+            return ObstacleSurfaceMeshes.empty()
+
     labels = np.asarray(
         pcd.cluster_dbscan(
             eps=float(cfg.dbscan_eps_m),
@@ -251,14 +263,27 @@ def reconstruct_obstacle_surface_meshes(
     if not unique_labels:
         return ObstacleSurfaceMeshes.empty()
 
+    voxel_size = float(cfg.voxel_size_m)
+    min_cluster_pts = int(cfg.min_cluster_points)
+    min_cluster_vox = int(cfg.min_cluster_voxels)
+
     # Deterministic ordering: largest cluster first, then rounded centroid.
     cluster_entries: List[Tuple[int, Tuple[float, float, float], np.ndarray]] = []
     for lbl in unique_labels:
         mask = labels == lbl
+        point_count = int(np.sum(mask))
+        if point_count < min_cluster_pts:
+            continue
+        if min_cluster_vox > 0:
+            occupied_voxels = len(
+                np.unique(np.floor(pts[mask] / voxel_size).astype(np.int64), axis=0)
+            )
+            if occupied_voxels < min_cluster_vox:
+                continue
         centroid = np.mean(pts[mask], axis=0)
         cluster_entries.append(
             (
-                int(np.sum(mask)),
+                point_count,
                 (
                     round(float(centroid[0]), 4),
                     round(float(centroid[1]), 4),
@@ -267,6 +292,8 @@ def reconstruct_obstacle_surface_meshes(
                 mask,
             )
         )
+    if not cluster_entries:
+        return ObstacleSurfaceMeshes.empty()
     cluster_entries.sort(key=lambda item: (-item[0], item[1]))
 
     cluster_meshes: List[o3d.geometry.TriangleMesh] = []

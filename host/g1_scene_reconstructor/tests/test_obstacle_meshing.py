@@ -167,6 +167,62 @@ def test_subtract_fitted_primitives_separates_floor_and_belt_from_obstacles():
     assert np.all(belt_dists > 0.02)
 
 
+def test_subtract_fitted_primitives_strips_sensor_noise_slivers_near_floor_and_belt():
+    """Wider primitive margins strip floor-rim, belt-top, and belt-edge slivers."""
+    from g1_scene_reconstructor.obstacle_mesh import subtract_fitted_primitives
+    from g1_scene_reconstructor.types import ObstacleMeshConfig
+
+    scene = _build_synthetic_obstacle_scene(floor_z=0.0)
+    belt_box = scene.belt_box
+    r_wb = belt_box.T_world_belt[:3, :3]
+    belt_center_world = belt_box.T_world_belt[:3, 3]
+    sx, sy, sz = belt_box.size_xyz
+
+    floor_slivers = np.array(
+        [[0.40, -0.35, 0.035], [1.10, 0.45, 0.035]], dtype=np.float32
+    )
+    belt_top_local = np.array(
+        [[0.0, 0.0, 0.5 * sz + 0.025], [0.25, -0.10, 0.5 * sz + 0.025]],
+        dtype=np.float64,
+    )
+    belt_edge_local = np.array(
+        [
+            [0.5 * sx + 0.012, 0.0, 0.0],
+            [-0.5 * sx - 0.012, 0.0, 0.0],
+            [0.0, 0.5 * sy + 0.012, 0.0],
+            [0.0, -0.5 * sy - 0.012, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    belt_slivers = (
+        np.vstack([belt_top_local, belt_edge_local]) @ r_wb.T + belt_center_world
+    ).astype(np.float32)
+
+    pts = np.vstack([scene.all_pts, floor_slivers, belt_slivers])
+    cols = np.vstack(
+        [
+            scene.all_cols,
+            np.tile(
+                np.array([0.5, 0.5, 0.5]),
+                (len(floor_slivers) + len(belt_slivers), 1),
+            ),
+        ]
+    )
+
+    obs = subtract_fitted_primitives(
+        pts, cols, belt_box, floor_z=0.0, config=ObstacleMeshConfig()
+    )
+
+    assert len(obs.points_world) == sum(len(v) for v in scene.vol.values())
+    tree = cKDTree(obs.points_world)
+    for member_pts in scene.vol.values():
+        dists, _ = tree.query(member_pts)
+        assert np.all(dists < 1e-5)
+    for noise_pts in (floor_slivers, belt_slivers):
+        dists, _ = tree.query(noise_pts)
+        assert np.all(dists > 0.005)
+
+
 def test_obstacle_max_range_zero_disables_cutoff(tmp_path: Path):
     """Setting max_range_m <= 0 or None retains far obstacles both in API and CLI."""
     from g1_scene_reconstructor.cli import reconstruct_scene_main
@@ -235,6 +291,69 @@ def test_reconstruct_obstacle_surface_meshes_returns_typed_dataclass():
     assert meshes.visual_mesh is not None
     assert len(meshes.cluster_meshes) >= 2
     assert meshes.raw_triangle_count > 0
+
+
+def test_reconstruct_obstacle_surface_meshes_drops_floating_noise_shards_and_outliers():
+    """SOR + min cluster point/voxel thresholds drop outliers and micro-shards."""
+    from g1_scene_reconstructor.obstacle_mesh import (
+        reconstruct_obstacle_surface_meshes,
+        subtract_fitted_primitives,
+    )
+    from g1_scene_reconstructor.types import ObstacleMeshConfig
+
+    scene = _build_synthetic_obstacle_scene()
+    obs = subtract_fitted_primitives(scene.all_pts, scene.all_cols, scene.belt_box)
+
+    rng = np.random.default_rng(123)
+    scattered_outliers = np.array(
+        [
+            [0.35 + 0.08 * i, -0.45 + 0.07 * (i % 4), 1.35 + 0.05 * (i % 3)]
+            for i in range(12)
+        ],
+        dtype=np.float32,
+    )
+    floating_shard = np.array([0.25, -0.25, 1.35], dtype=np.float32) + rng.uniform(
+        -0.02, 0.02, size=(35, 3)
+    ).astype(np.float32)
+    micro_blob = np.array([0.95, 0.35, 1.25], dtype=np.float32) + rng.uniform(
+        -0.01, 0.01, size=(90, 3)
+    ).astype(np.float32)
+    injected_noise = np.vstack([scattered_outliers, floating_shard, micro_blob])
+    injected_cols = np.tile(np.array([0.9, 0.9, 0.1]), (len(injected_noise), 1))
+
+    noisy_pts = np.vstack([obs.points_world, injected_noise])
+    noisy_cols = np.vstack([obs.colors, injected_cols])
+
+    meshes = reconstruct_obstacle_surface_meshes(
+        noisy_pts, noisy_cols, config=ObstacleMeshConfig()
+    )
+    assert meshes.visual_mesh is not None
+    assert len(meshes.cluster_meshes) == 2
+
+    vis_verts = np.asarray(meshes.visual_mesh.vertices, dtype=np.float64)
+    dists, _ = cKDTree(vis_verts).query(injected_noise.astype(np.float64))
+    assert float(dists.min()) > 0.15
+
+
+def test_reconstruct_obstacle_surface_meshes_preserves_detail_above_legacy_4000_cap():
+    """Large scenes preserve up to 20k visual triangles instead of crushing at 4k."""
+    from g1_scene_reconstructor.obstacle_mesh import reconstruct_obstacle_surface_meshes
+    from g1_scene_reconstructor.types import ObstacleMeshConfig
+    from tests.fixtures import _sample_box_surface
+
+    boxes = [
+        _sample_box_surface((1.2, -0.8, 0.6), (0.6, 0.6, 1.0), step=0.02),
+        _sample_box_surface((1.2, 0.8, 0.6), (0.6, 0.6, 1.0), step=0.02),
+        _sample_box_surface((-1.2, 0.0, 0.6), (0.6, 0.6, 1.0), step=0.02),
+    ]
+    pts = np.vstack(boxes).astype(np.float32)
+
+    meshes = reconstruct_obstacle_surface_meshes(pts, None, config=ObstacleMeshConfig())
+    assert meshes.visual_mesh is not None
+    assert meshes.raw_triangle_count > 12_000
+    tri_count = len(meshes.visual_mesh.triangles)
+    assert 6_000 < tri_count < meshes.raw_triangle_count
+    assert tri_count <= 20_000
 
 
 def test_reconstruct_static_obstacles_emits_colored_visual_and_coacd_hulls(

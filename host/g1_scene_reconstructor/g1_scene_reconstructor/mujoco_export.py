@@ -1,13 +1,13 @@
 """MuJoCo conveyor workstation scene composition and export."""
 
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Optional, Sequence
 import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
 
-from g1_scene_reconstructor.io import load_scene_meta
+from g1_scene_reconstructor.io import load_scene_meta, resolve_obstacle_asset_paths
 from g1_scene_reconstructor.mujoco_robot import (
     D435_CAMERA_NAME,
     DEFAULT_CAMERA_HEIGHT,
@@ -58,34 +58,6 @@ __all__ = [
 ]
 
 
-def _resolve_obstacle_asset_paths(
-    scene_dir: Path, scene_meta: SceneMeta
-) -> Tuple[Optional[Path], List[Path]]:
-    vis_path: Optional[Path] = None
-    vis_rel = scene_meta.artifacts.get("static_obstacles_visual_mesh")
-    if isinstance(vis_rel, str) and vis_rel:
-        candidate = scene_dir / vis_rel
-        if candidate.is_file():
-            vis_path = candidate
-
-    col_paths: List[Path] = []
-    for key in (
-        "static_obstacles_collision_meshes_stl",
-        "static_obstacles_collision_meshes_obj",
-    ):
-        raw_list = scene_meta.artifacts.get(key)
-        if isinstance(raw_list, list) and raw_list:
-            resolved = [
-                scene_dir / str(rel)
-                for rel in raw_list
-                if isinstance(rel, str) and (scene_dir / rel).is_file()
-            ]
-            if resolved:
-                col_paths = resolved
-                break
-    return vis_path, col_paths
-
-
 def _build_scene_xml(
     *,
     elements: _DerivedUpperBodyElements,
@@ -97,9 +69,8 @@ def _build_scene_xml(
     cfg: MujocoExportConfig,
 ) -> ET.Element:
     belt = scene_meta.conveyor_belt
-    belt_center = np.asarray(belt.T_world_belt[:3, 3], dtype=np.float64).copy()
     # Anchor the belt top surface at top_z_world so editing thickness preserves Z.
-    belt_center[2] = float(belt.top_z_world) - 0.5 * float(belt.size_xyz[2])
+    belt_center = belt.anchored_center_world()
     r_wb = np.asarray(belt.T_world_belt[:3, :3], dtype=np.float64)
     belt_axis_local = r_wb.T @ belt_axis_world
     belt_axis_local = belt_axis_local / float(np.linalg.norm(belt_axis_local))
@@ -398,7 +369,7 @@ def export_mujoco_scene(
         cfg=cfg,
     )
 
-    vis_mesh_path, col_mesh_paths = _resolve_obstacle_asset_paths(
+    vis_mesh_path, col_mesh_paths = resolve_obstacle_asset_paths(
         resolved_scene_dir, scene_meta
     )
     scene_root = _build_scene_xml(
