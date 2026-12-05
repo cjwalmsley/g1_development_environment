@@ -272,6 +272,17 @@ class ConveyorBeltBox:
         center[2] = float(self.top_z_world) - 0.5 * float(self.size_xyz[2])
         return center
 
+    def top_center_world(self) -> np.ndarray:
+        """Return belt top-surface center in world frame."""
+        return np.array(
+            [
+                float(self.T_world_belt[0, 3]),
+                float(self.T_world_belt[1, 3]),
+                float(self.top_z_world),
+            ],
+            dtype=np.float64,
+        )
+
     def world_to_local(self, points_world: np.ndarray) -> np.ndarray:
         """Transform (N, 3) world-frame points into the belt's local frame."""
         pts = np.asarray(points_world, dtype=np.float64)
@@ -537,6 +548,19 @@ class SceneMeta:
             items=parsed_items,
             diagnostics=dict(data.get("diagnostics", {})),
         )
+
+
+@dataclass(frozen=True)
+class CoacdConfig:
+    """Parameters controlling CoACD convex decomposition and hull filtering."""
+
+    input_max_triangles: int = 4000
+    threshold: float = 0.06
+    max_convex_hull: int = 16
+    preprocess_resolution: int = 40
+    max_ch_vertex: int = 256
+    seed: int = 42
+    min_hull_volume_m3: float = 1e-7
 
 
 @dataclass

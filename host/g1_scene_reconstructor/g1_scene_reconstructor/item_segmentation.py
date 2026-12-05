@@ -1,11 +1,11 @@
 """Above-belt pickable item segmentation, watertight meshing, and CoACD."""
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import open3d as o3d
-from scipy import ndimage
 from scipy.spatial.transform import Rotation
 import trimesh
 
@@ -26,16 +26,31 @@ from g1_scene_reconstructor.obstacle_mesh import (
     _build_convex_hull_trimesh,
     _finalize_visual_mesh,
     _normalize_colors,
+    build_filled_voxel_grid,
     build_voxel_surface_mesh_from_occupied,
+    decimate_visual_mesh,
     decompose_mesh_coacd,
+    voxelize_colored_points,
 )
 from g1_scene_reconstructor.types import (
+    CoacdConfig,
     ConveyorBeltBox,
     ItemCatalogEntry,
     ItemPose,
     ItemReconstructionConfig,
     ItemReconstructionResult,
 )
+
+
+@dataclass(frozen=True)
+class _ClusterCandidate:
+    """Scored DBSCAN cluster candidate above the conveyor belt."""
+
+    near_belt: bool
+    point_count: int
+    xy_distance: float
+    rounded_centroid: Tuple[float, float, float]
+    mask: np.ndarray
 
 
 def _o3d_mesh_to_trimesh(mesh: o3d.geometry.TriangleMesh) -> trimesh.Trimesh:
@@ -91,14 +106,7 @@ def _crop_points_above_belt(
 
     cols = _normalize_colors(colors, len(pts))
     r_wb = np.asarray(belt.T_world_belt[:3, :3], dtype=np.float64)
-    belt_top_center = np.array(
-        [
-            float(belt.T_world_belt[0, 3]),
-            float(belt.T_world_belt[1, 3]),
-            float(belt.top_z_world),
-        ],
-        dtype=np.float64,
-    )
+    belt_top_center = belt.top_center_world()
     local_pts = (pts - belt_top_center) @ r_wb
     sx, sy, _ = belt.size_xyz
     mask = (
@@ -149,9 +157,7 @@ def _select_item_cluster(
         ),
         dtype=np.int64,
     )
-    candidates: List[
-        Tuple[bool, int, float, Tuple[float, float, float], np.ndarray]
-    ] = []
+    candidates: List[_ClusterCandidate] = []
     resting_limit = float(cfg.belt_z_margin_m) + float(cfg.max_resting_gap_m)
     for lbl in np.unique(labels):
         if lbl < 0:
@@ -165,16 +171,16 @@ def _select_item_cluster(
         centroid = np.mean(cluster_pts, axis=0)
         xy_dist = float(np.hypot(centroid[0], centroid[1]))
         candidates.append(
-            (
-                min_z <= resting_limit,
-                count,
-                xy_dist,
-                (
+            _ClusterCandidate(
+                near_belt=min_z <= resting_limit,
+                point_count=count,
+                xy_distance=xy_dist,
+                rounded_centroid=(
                     round(float(centroid[0]), 4),
                     round(float(centroid[1]), 4),
                     round(float(centroid[2]), 4),
                 ),
-                mask,
+                mask=mask,
             )
         )
 
@@ -183,11 +189,13 @@ def _select_item_cluster(
             "No item cluster met DBSCAN size threshold above the conveyor belt"
         )
 
-    resting_candidates = [c for c in candidates if c[0]]
+    resting_candidates = [c for c in candidates if c.near_belt]
     pool = resting_candidates if resting_candidates else candidates
     # Largest point count first, then closest to belt center, then rounded centroid.
-    pool.sort(key=lambda item: (-item[1], item[2], item[3]))
-    winner_mask = pool[0][4]
+    pool.sort(
+        key=lambda item: (-item.point_count, item.xy_distance, item.rounded_centroid)
+    )
+    winner_mask = pool[0].mask
     return local_pts[winner_mask], local_cols[winner_mask], len(candidates)
 
 
@@ -198,21 +206,12 @@ def _build_watertight_item_mesh(
 ) -> Tuple[o3d.geometry.TriangleMesh, np.ndarray, Tuple[float, float, float]]:
     """Build a watertight centered colored item mesh and return belt-top origin."""
     voxel_size = float(cfg.voxel_size_m)
-    ijk = np.floor(cluster_pts_belt_top / voxel_size).astype(np.int64)
-    if cfg.extrude_bottom_to_belt:
-        ijk[:, 2] = np.maximum(ijk[:, 2], 0)
-
-    unique_ijk, inv = np.unique(ijk, axis=0, return_inverse=True)
-    voxel_colors = np.zeros((len(unique_ijk), 3), dtype=np.float64)
-    np.add.at(voxel_colors, inv, cluster_cols)
-    counts = np.bincount(inv)
-    voxel_colors /= counts[:, None]
-
-    color_map: Dict[Tuple[int, int, int], np.ndarray] = {
-        (int(row[0]), int(row[1]), int(row[2])): voxel_colors[idx]
-        for idx, row in enumerate(unique_ijk)
-    }
-    fallback_color = np.mean(voxel_colors, axis=0)
+    unique_ijk, color_map, fallback_color = voxelize_colored_points(
+        cluster_pts_belt_top,
+        cluster_cols,
+        voxel_size,
+        clamp_min_z_zero=cfg.extrude_bottom_to_belt,
+    )
 
     if cfg.extrude_bottom_to_belt:
         col_heights: Dict[Tuple[int, int], Tuple[int, np.ndarray]] = {}
@@ -233,25 +232,11 @@ def _build_watertight_item_mesh(
     else:
         base_ijk = unique_ijk
 
-    mins = base_ijk.min(axis=0)
-    maxs = base_ijk.max(axis=0)
-    shape = (
-        int(maxs[0] - mins[0] + 1),
-        int(maxs[1] - mins[1] + 1),
-        int(maxs[2] - mins[2] + 1),
+    grid, mins = build_filled_voxel_grid(
+        base_ijk,
+        fill_interior_holes=cfg.fill_interior_holes,
+        max_fill_grid_cells=cfg.max_fill_grid_cells,
     )
-    grid = np.zeros(shape, dtype=bool)
-    rel = base_ijk - mins
-    grid[rel[:, 0], rel[:, 1], rel[:, 2]] = True
-
-    grid_cells = shape[0] * shape[1] * shape[2]
-    if (
-        cfg.fill_interior_holes
-        and grid_cells <= int(cfg.max_fill_grid_cells)
-        and min(shape) >= 3
-    ):
-        grid = ndimage.binary_fill_holes(grid)
-
     grid = _resolve_voxel_grid_pinches(grid)
     occupied_ijk = np.argwhere(grid) + mins
 
@@ -275,26 +260,18 @@ def _build_watertight_item_mesh(
 
     mesh.translate(-local_origin)
     centered_pts = cluster_pts_belt_top - local_origin
-    mesh = _finalize_visual_mesh(mesh, centered_pts, cluster_cols)
-
-    raw_tris = int(len(mesh.triangles))
-    if raw_tris > int(cfg.visual_target_triangles):
-        target_tris = min(
-            int(cfg.visual_target_triangles),
-            max(
-                int(cfg.visual_min_triangles),
-                int(round(raw_tris * float(cfg.visual_decimation_ratio))),
-            ),
+    if int(len(mesh.triangles)) > int(cfg.visual_target_triangles):
+        mesh = decimate_visual_mesh(
+            mesh,
+            centered_pts,
+            cluster_cols,
+            target_triangles=cfg.visual_target_triangles,
+            decimation_ratio=cfg.visual_decimation_ratio,
+            min_triangles=cfg.visual_min_triangles,
+            require_watertight=True,
         )
-        if 4 <= target_tris < raw_tris:
-            decimated = mesh.simplify_quadric_decimation(
-                target_number_of_triangles=target_tris
-            )
-            decimated = _finalize_visual_mesh(decimated, centered_pts, cluster_cols)
-            if len(decimated.triangles) >= 4:
-                tm_dec = _o3d_mesh_to_trimesh(decimated)
-                if tm_dec.is_watertight and abs(float(tm_dec.volume)) > 0.0:
-                    mesh = decimated
+    else:
+        mesh = _finalize_visual_mesh(mesh, centered_pts, cluster_cols)
 
     tm_final = _o3d_mesh_to_trimesh(mesh)
     if not tm_final.is_watertight:
@@ -350,13 +327,15 @@ def reconstruct_item(
 
     hulls = decompose_mesh_coacd(
         visual_mesh,
-        input_max_triangles=cfg.coacd_input_max_triangles,
-        threshold=cfg.coacd_threshold,
-        max_convex_hull=cfg.coacd_max_convex_hull,
-        preprocess_resolution=cfg.coacd_preprocess_resolution,
-        max_ch_vertex=cfg.coacd_max_ch_vertex,
-        seed=cfg.coacd_seed,
-        min_hull_volume_m3=cfg.min_hull_volume_m3,
+        coacd_config=CoacdConfig(
+            input_max_triangles=cfg.coacd_input_max_triangles,
+            threshold=cfg.coacd_threshold,
+            max_convex_hull=cfg.coacd_max_convex_hull,
+            preprocess_resolution=cfg.coacd_preprocess_resolution,
+            max_ch_vertex=cfg.coacd_max_ch_vertex,
+            seed=cfg.coacd_seed,
+            min_hull_volume_m3=cfg.min_hull_volume_m3,
+        ),
     )
     if not hulls:
         fallback_hull = _build_convex_hull_trimesh(
@@ -379,14 +358,7 @@ def reconstruct_item(
 
     belt = scene_meta.conveyor_belt
     r_wb = np.asarray(belt.T_world_belt[:3, :3], dtype=np.float64)
-    belt_top_center = np.array(
-        [
-            float(belt.T_world_belt[0, 3]),
-            float(belt.T_world_belt[1, 3]),
-            float(belt.top_z_world),
-        ],
-        dtype=np.float64,
-    )
+    belt_top_center = belt.top_center_world()
     resting_pos_world = belt_top_center + r_wb @ local_origin_belt_top
     resting_quat_xyzw = Rotation.from_matrix(r_wb).as_quat()
 

@@ -63,6 +63,7 @@ from g1_scene_reconstructor.self_filter import (
 )
 from g1_scene_reconstructor.types import (
     CameraIntrinsics,
+    CoacdConfig,
     ConveyorBeltBox,
     ConveyorFitConfig,
     FloorConfig,
@@ -95,6 +96,7 @@ __version__ = "0.1.0"
 __all__ = [
     "BeltDriveState",
     "CameraIntrinsics",
+    "CoacdConfig",
     "ConveyorBeltBox",
     "ConveyorFitConfig",
     "D435_CAMERA_NAME",
