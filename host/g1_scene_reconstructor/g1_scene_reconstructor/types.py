@@ -1,6 +1,7 @@
 """Shared dataclasses and configuration contracts for host scene reconstruction."""
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -336,6 +337,134 @@ class ConveyorBeltBox:
 
 
 @dataclass
+class ItemPose:
+    """SE(3) pose of an item in world frame."""
+
+    position: Tuple[float, float, float]
+    orientation_xyzw: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+
+    def to_dict(self) -> Dict[str, List[float]]:
+        """Serialize pose to a YAML-friendly dict."""
+        return {
+            "position": [float(v) for v in self.position],
+            "orientation_xyzw": [float(v) for v in self.orientation_xyzw],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "ItemPose":
+        """Construct and validate ItemPose from a parsed YAML dictionary."""
+        raw_pos = data.get("position")
+        if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) != 3:
+            raise ValueError("ItemPose.position must be a 3-element sequence")
+        pos = tuple(float(v) for v in raw_pos)
+        if not all(math.isfinite(v) for v in pos):
+            raise ValueError("ItemPose.position must contain finite numbers")
+
+        raw_quat = data.get("orientation_xyzw", (0.0, 0.0, 0.0, 1.0))
+        if not isinstance(raw_quat, (list, tuple)) or len(raw_quat) != 4:
+            raise ValueError("ItemPose.orientation_xyzw must be a 4-element sequence")
+        quat = [float(v) for v in raw_quat]
+        if not all(math.isfinite(v) for v in quat):
+            raise ValueError("ItemPose.orientation_xyzw must contain finite numbers")
+        norm = math.sqrt(sum(v * v for v in quat))
+        if norm <= 1e-12:
+            raise ValueError("ItemPose.orientation_xyzw must have non-zero norm")
+        quat = [v / norm for v in quat]
+        return cls(
+            position=(pos[0], pos[1], pos[2]),
+            orientation_xyzw=(quat[0], quat[1], quat[2], quat[3]),
+        )
+
+
+@dataclass
+class ItemCatalogEntry:
+    """Catalog metadata for a segmented pickable item under scene_meta.yaml."""
+
+    name: str
+    visual_mesh: str
+    collision_meshes_obj: List[str]
+    collision_meshes_stl: List[str]
+    resting_pose: ItemPose
+    size_xyz: Tuple[float, float, float]
+    mass_kg: float = 0.25
+    friction: Tuple[float, float, float] = (1.0, 0.005, 0.0001)
+    color_rgba: Tuple[float, float, float, float] = (0.85, 0.72, 0.45, 1.0)
+    enabled: bool = True
+
+    def to_dict(self) -> Dict[str, object]:
+        """Serialize item catalog entry to a YAML-friendly dict."""
+        return {
+            "visual_mesh": str(self.visual_mesh),
+            "collision_meshes_obj": [str(p) for p in self.collision_meshes_obj],
+            "collision_meshes_stl": [str(p) for p in self.collision_meshes_stl],
+            "resting_pose": self.resting_pose.to_dict(),
+            "size_xyz": [float(v) for v in self.size_xyz],
+            "mass_kg": float(self.mass_kg),
+            "friction": [float(v) for v in self.friction],
+            "color_rgba": [float(v) for v in self.color_rgba],
+            "enabled": bool(self.enabled),
+        }
+
+    @classmethod
+    def from_dict(cls, name: str, data: Mapping[str, Any]) -> "ItemCatalogEntry":
+        """Construct and validate ItemCatalogEntry from a parsed YAML mapping."""
+        if not isinstance(data, Mapping):
+            raise ValueError(f"Item '{name}' entry must be a mapping")
+        pose_raw = data.get("resting_pose")
+        if not isinstance(pose_raw, Mapping):
+            raise ValueError(f"Item '{name}' resting_pose must be a mapping")
+
+        raw_size = data.get("size_xyz")
+        if not isinstance(raw_size, (list, tuple)) or len(raw_size) != 3:
+            raise ValueError(f"Item '{name}' size_xyz must be a 3-element sequence")
+        size_xyz = (float(raw_size[0]), float(raw_size[1]), float(raw_size[2]))
+        if not all(math.isfinite(v) and v > 0.0 for v in size_xyz):
+            raise ValueError(f"Item '{name}' size_xyz dimensions must be positive")
+
+        mass_kg = float(data.get("mass_kg", 0.25))
+        if not math.isfinite(mass_kg) or mass_kg <= 0.0:
+            raise ValueError(f"Item '{name}' mass_kg must be positive and finite")
+
+        raw_fric = data.get("friction", (1.0, 0.005, 0.0001))
+        if not isinstance(raw_fric, (list, tuple)) or len(raw_fric) != 3:
+            raise ValueError(f"Item '{name}' friction must be a 3-element sequence")
+        friction = (float(raw_fric[0]), float(raw_fric[1]), float(raw_fric[2]))
+        if not all(math.isfinite(v) and v >= 0.0 for v in friction):
+            raise ValueError(f"Item '{name}' friction values must be non-negative")
+
+        raw_rgba = data.get("color_rgba", (0.85, 0.72, 0.45, 1.0))
+        if not isinstance(raw_rgba, (list, tuple)) or len(raw_rgba) not in (3, 4):
+            raise ValueError(f"Item '{name}' color_rgba must be 3 or 4 floats")
+        rgba_vals = [float(v) for v in raw_rgba]
+        if len(rgba_vals) == 3:
+            rgba_vals.append(1.0)
+        if not all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in rgba_vals):
+            raise ValueError(f"Item '{name}' color_rgba values must be in [0, 1]")
+
+        raw_obj = data.get("collision_meshes_obj") or []
+        raw_stl = data.get("collision_meshes_stl") or []
+        if not isinstance(raw_obj, list) or not isinstance(raw_stl, list):
+            raise ValueError(f"Item '{name}' collision mesh lists must be lists")
+
+        visual_mesh = str(data.get("visual_mesh", "")).strip()
+        if not visual_mesh:
+            raise ValueError(f"Item '{name}' visual_mesh must be non-empty")
+
+        return cls(
+            name=str(data.get("name", name)),
+            visual_mesh=visual_mesh,
+            collision_meshes_obj=[str(p) for p in raw_obj],
+            collision_meshes_stl=[str(p) for p in raw_stl],
+            resting_pose=ItemPose.from_dict(pose_raw),
+            size_xyz=size_xyz,
+            mass_kg=mass_kg,
+            friction=friction,
+            color_rgba=(rgba_vals[0], rgba_vals[1], rgba_vals[2], rgba_vals[3]),
+            enabled=bool(data.get("enabled", True)),
+        )
+
+
+@dataclass
 class SceneMeta:
     """Canonical human-editable scene manifest (scene_meta.yaml)."""
 
@@ -348,7 +477,7 @@ class SceneMeta:
     standing_joints: Dict[str, float]
     camera_intrinsics: Optional[CameraIntrinsics]
     artifacts: Dict[str, object] = field(default_factory=dict)
-    items: Dict[str, object] = field(default_factory=dict)
+    items: Dict[str, ItemCatalogEntry] = field(default_factory=dict)
     diagnostics: Dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, object]:
@@ -367,7 +496,7 @@ class SceneMeta:
                 else None
             ),
             "artifacts": dict(self.artifacts),
-            "items": dict(self.items),
+            "items": {str(k): v.to_dict() for k, v in self.items.items()},
             "diagnostics": dict(self.diagnostics),
         }
 
@@ -379,12 +508,18 @@ class SceneMeta:
         belt_raw = data["conveyor_belt"]
         joints_raw = data.get("standing_joints", {})
         intr_raw = data.get("camera_intrinsics")
+        items_raw = data.get("items") or {}
         if not isinstance(roi_raw, dict):
             raise ValueError("workspace_roi must be a mapping")
         if not isinstance(belt_raw, dict):
             raise ValueError("conveyor_belt must be a mapping")
         if not isinstance(joints_raw, dict):
             raise ValueError("standing_joints must be a mapping")
+        if not isinstance(items_raw, dict):
+            raise ValueError("items must be a mapping")
+        parsed_items = {
+            str(k): ItemCatalogEntry.from_dict(str(k), v) for k, v in items_raw.items()
+        }
         return cls(
             schema_version=int(data["schema_version"]),
             scene_name=str(data["scene_name"]),
@@ -399,7 +534,7 @@ class SceneMeta:
                 else None
             ),
             artifacts=dict(data.get("artifacts", {})),
-            items=dict(data.get("items", {})),
+            items=parsed_items,
             diagnostics=dict(data.get("diagnostics", {})),
         )
 
@@ -557,6 +692,62 @@ class MujocoExportResult:
     camera_name: str
     camera_resolution: Tuple[int, int]
     camera_fovy_deg: float
+    spawned_item_names: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ItemReconstructionConfig:
+    """Parameters for above-belt item segmentation, meshing, and CoACD."""
+
+    self_filter: SelfFilterConfig = field(default_factory=SelfFilterConfig)
+    fusion: FusionConfig = field(
+        default_factory=lambda: FusionConfig(voxel_size_m=0.005)
+    )
+    belt_z_margin_m: float = 0.008
+    belt_xy_margin_m: float = 0.0
+    max_height_above_belt_m: float = 0.50
+    max_resting_gap_m: float = 0.06
+    sor_nb_neighbors: int = 16
+    sor_std_ratio: float = 2.0
+    dbscan_eps_m: float = 0.035
+    dbscan_min_points: int = 15
+    min_cluster_points: int = 40
+    voxel_size_m: float = 0.008
+    extrude_bottom_to_belt: bool = True
+    fill_interior_holes: bool = True
+    max_fill_grid_cells: int = 4_000_000
+    visual_target_triangles: int = 4000
+    visual_decimation_ratio: float = 0.5
+    visual_min_triangles: int = 100
+    coacd_input_max_triangles: int = 2000
+    coacd_threshold: float = 0.05
+    coacd_max_convex_hull: int = 8
+    coacd_preprocess_resolution: int = 40
+    coacd_max_ch_vertex: int = 256
+    coacd_seed: int = 42
+    min_hull_volume_m3: float = 1e-8
+    default_mass_kg: float = 0.25
+    default_friction: Tuple[float, float, float] = (1.0, 0.005, 0.0001)
+
+
+@dataclass
+class ItemReconstructionResult:
+    """Paths, metadata, and diagnostics returned by reconstruct_item()."""
+
+    scene_dir: Path
+    scene_meta_path: Path
+    item_name: str
+    item_dir: Path
+    entry: ItemCatalogEntry
+    visual_mesh_path: Path
+    collision_obj_paths: List[Path]
+    collision_stl_paths: List[Path]
+    cropped_point_count: int
+    cluster_point_count: int
+    candidate_cluster_count: int
+    visual_triangle_count: int
+    collision_hull_count: int
+    visual_is_watertight: bool
 
 
 @dataclass
@@ -580,3 +771,5 @@ class MoveItExportResult:
     mesh_stl_paths: List[Path]
     primitive_ids: List[str]
     mesh_ids: List[str]
+    item_ids: List[str] = field(default_factory=list)
+    item_stl_paths: List[Path] = field(default_factory=list)

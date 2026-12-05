@@ -112,6 +112,61 @@ def subtract_fitted_primitives(
     )
 
 
+def build_voxel_surface_mesh_from_occupied(
+    occupied_ijk: np.ndarray,
+    color_map: Dict[Tuple[int, int, int], np.ndarray],
+    fallback_color: np.ndarray,
+    voxel_size: float,
+) -> o3d.geometry.TriangleMesh:
+    """Build a colored outer-boundary triangle mesh from occupied integer voxels."""
+    occupied_set = {(int(row[0]), int(row[1]), int(row[2])) for row in occupied_ijk}
+
+    verts_dict: Dict[Tuple[int, int, int], int] = {}
+    verts_list: List[Tuple[int, int, int]] = []
+    vert_color_sum: List[np.ndarray] = []
+    vert_color_cnt: List[int] = []
+    faces: List[List[int]] = []
+
+    for ix, iy, iz in occupied_set:
+        vox_col = color_map.get((ix, iy, iz), fallback_color)
+        for (dx, dy, dz), corners in _VOXEL_FACE_DEFS:
+            if (ix + dx, iy + dy, iz + dz) in occupied_set:
+                continue
+            quad_indices: List[int] = []
+            for cx, cy, cz in corners:
+                key = (ix + cx, iy + cy, iz + cz)
+                vi = verts_dict.get(key)
+                if vi is None:
+                    vi = len(verts_list)
+                    verts_dict[key] = vi
+                    verts_list.append(key)
+                    vert_color_sum.append(vox_col.copy())
+                    vert_color_cnt.append(1)
+                else:
+                    vert_color_sum[vi] += vox_col
+                    vert_color_cnt[vi] += 1
+                quad_indices.append(vi)
+            faces.append([quad_indices[0], quad_indices[1], quad_indices[2]])
+            faces.append([quad_indices[0], quad_indices[2], quad_indices[3]])
+
+    mesh = o3d.geometry.TriangleMesh()
+    if not faces:
+        return mesh
+
+    v_arr = np.asarray(verts_list, dtype=np.float64) * float(voxel_size)
+    c_arr = np.clip(
+        np.asarray(vert_color_sum, dtype=np.float64)
+        / np.asarray(vert_color_cnt, dtype=np.float64)[:, None],
+        0.0,
+        1.0,
+    )
+    mesh.vertices = o3d.utility.Vector3dVector(v_arr)
+    mesh.triangles = o3d.utility.Vector3iVector(np.asarray(faces, dtype=np.int32))
+    mesh.vertex_colors = o3d.utility.Vector3dVector(c_arr)
+    mesh.compute_vertex_normals()
+    return mesh
+
+
 def _build_cluster_voxel_surface_mesh(
     points: np.ndarray,
     colors: np.ndarray,
@@ -154,53 +209,10 @@ def _build_cluster_voxel_surface_mesh(
     else:
         occupied_ijk = unique_ijk
 
-    occupied_set = {(int(row[0]), int(row[1]), int(row[2])) for row in occupied_ijk}
     fallback_color = np.mean(voxel_colors, axis=0)
-
-    verts_dict: Dict[Tuple[int, int, int], int] = {}
-    verts_list: List[Tuple[int, int, int]] = []
-    vert_color_sum: List[np.ndarray] = []
-    vert_color_cnt: List[int] = []
-    faces: List[List[int]] = []
-
-    for ix, iy, iz in occupied_set:
-        vox_col = color_map.get((ix, iy, iz), fallback_color)
-        for (dx, dy, dz), corners in _VOXEL_FACE_DEFS:
-            if (ix + dx, iy + dy, iz + dz) in occupied_set:
-                continue
-            quad_indices: List[int] = []
-            for cx, cy, cz in corners:
-                key = (ix + cx, iy + cy, iz + cz)
-                vi = verts_dict.get(key)
-                if vi is None:
-                    vi = len(verts_list)
-                    verts_dict[key] = vi
-                    verts_list.append(key)
-                    vert_color_sum.append(vox_col.copy())
-                    vert_color_cnt.append(1)
-                else:
-                    vert_color_sum[vi] += vox_col
-                    vert_color_cnt[vi] += 1
-                quad_indices.append(vi)
-            faces.append([quad_indices[0], quad_indices[1], quad_indices[2]])
-            faces.append([quad_indices[0], quad_indices[2], quad_indices[3]])
-
-    mesh = o3d.geometry.TriangleMesh()
-    if not faces:
-        return mesh
-
-    v_arr = np.asarray(verts_list, dtype=np.float64) * voxel_size
-    c_arr = np.clip(
-        np.asarray(vert_color_sum, dtype=np.float64)
-        / np.asarray(vert_color_cnt, dtype=np.float64)[:, None],
-        0.0,
-        1.0,
+    return build_voxel_surface_mesh_from_occupied(
+        occupied_ijk, color_map, fallback_color, voxel_size
     )
-    mesh.vertices = o3d.utility.Vector3dVector(v_arr)
-    mesh.triangles = o3d.utility.Vector3iVector(np.asarray(faces, dtype=np.int32))
-    mesh.vertex_colors = o3d.utility.Vector3dVector(c_arr)
-    mesh.compute_vertex_normals()
-    return mesh
 
 
 def _finalize_visual_mesh(
@@ -372,14 +384,45 @@ def _build_convex_hull_trimesh(vertices: np.ndarray) -> Optional[trimesh.Trimesh
 def decompose_mesh_coacd(
     mesh: o3d.geometry.TriangleMesh,
     config: Optional[ObstacleMeshConfig] = None,
+    *,
+    input_max_triangles: Optional[int] = None,
+    threshold: Optional[float] = None,
+    max_convex_hull: Optional[int] = None,
+    preprocess_resolution: Optional[int] = None,
+    max_ch_vertex: Optional[int] = None,
+    seed: Optional[int] = None,
+    min_hull_volume_m3: Optional[float] = None,
 ) -> List[trimesh.Trimesh]:
     """Decompose a watertight surface mesh into convex collision hulls via CoACD."""
     cfg = config or ObstacleMeshConfig()
     if len(mesh.vertices) < 4 or len(mesh.triangles) < 4:
         return []
 
+    max_tris = int(
+        cfg.coacd_input_max_triangles
+        if input_max_triangles is None
+        else input_max_triangles
+    )
+    eff_threshold = float(cfg.coacd_threshold if threshold is None else threshold)
+    eff_max_ch = int(
+        cfg.coacd_max_convex_hull_per_cluster
+        if max_convex_hull is None
+        else max_convex_hull
+    )
+    eff_prep_res = int(
+        cfg.coacd_preprocess_resolution
+        if preprocess_resolution is None
+        else preprocess_resolution
+    )
+    eff_max_vert = int(
+        cfg.coacd_max_ch_vertex if max_ch_vertex is None else max_ch_vertex
+    )
+    eff_seed = int(cfg.coacd_seed if seed is None else seed)
+    eff_min_vol = float(
+        cfg.min_hull_volume_m3 if min_hull_volume_m3 is None else min_hull_volume_m3
+    )
+
     work_mesh = mesh
-    max_tris = int(cfg.coacd_input_max_triangles)
     if max_tris > 0 and len(mesh.triangles) > max_tris:
         work_mesh = mesh.simplify_quadric_decimation(
             target_number_of_triangles=max_tris
@@ -394,11 +437,11 @@ def decompose_mesh_coacd(
     coacd.set_log_level("error")
     parts = coacd.run_coacd(
         coacd.Mesh(verts, tris),
-        threshold=float(cfg.coacd_threshold),
-        max_convex_hull=int(cfg.coacd_max_convex_hull_per_cluster),
-        preprocess_resolution=int(cfg.coacd_preprocess_resolution),
-        max_ch_vertex=int(cfg.coacd_max_ch_vertex),
-        seed=int(cfg.coacd_seed),
+        threshold=eff_threshold,
+        max_convex_hull=eff_max_ch,
+        preprocess_resolution=eff_prep_res,
+        max_ch_vertex=eff_max_vert,
+        seed=eff_seed,
     )
 
     hulls: List[trimesh.Trimesh] = []
@@ -419,11 +462,7 @@ def decompose_mesh_coacd(
             continue
         if float(tm.volume) < 0.0:
             tm.invert()
-        if (
-            tm.is_convex
-            and tm.is_watertight
-            and float(tm.volume) > float(cfg.min_hull_volume_m3)
-        ):
+        if tm.is_convex and tm.is_watertight and float(tm.volume) > eff_min_vol:
             hulls.append(tm)
     return hulls
 

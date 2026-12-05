@@ -344,6 +344,138 @@ class TestPlanningSceneLoaderIntegration:
             loader_node.destroy_node()
             sub_node.destroy_node()
 
+    def test_publishes_captured_items_as_named_collision_objects(self, tmp_path: Path):
+        from g1_scene_capture.planning_scene_loader import PlanningSceneLoaderNode
+
+        captures_root = tmp_path / "captures"
+        moveit_dir, _, _, _ = _create_moveit_bundle_fixture(
+            captures_root, scene_name="item_cell"
+        )
+        items_mesh_dir = moveit_dir / "meshes" / "items"
+        _write_binary_tetrahedron_stl(items_mesh_dir / "bread_roll" / "hull_000.stl")
+        _write_ascii_tetrahedron_stl(items_mesh_dir / "bread_roll" / "hull_001.stl")
+        _write_binary_tetrahedron_stl(items_mesh_dir / "tray_b" / "hull_000.stl")
+
+        _, bread_quat = _euler_zyx_to_matrix_and_quat(78.0, 0.0, 0.0)
+        _, tray_quat = _euler_zyx_to_matrix_and_quat(-35.0, 0.0, 0.0)
+
+        yaml_path = moveit_dir / "scene.yaml"
+        with open(yaml_path, "r", encoding="utf-8") as handle:
+            raw_bundle = yaml.safe_load(handle)
+
+        raw_bundle["items"] = [
+            {
+                "id": "bread_roll",
+                "meshes": [
+                    "meshes/items/bread_roll/hull_000.stl",
+                    "meshes/items/bread_roll/hull_001.stl",
+                ],
+                "pose": {
+                    "position": [0.64, 0.02, 0.855],
+                    "orientation_xyzw": [float(v) for v in bread_quat],
+                },
+                "scale": [1.0, 1.0, 1.0],
+                "color_rgba": [0.9, 0.37, 0.14, 1.0],
+            },
+            {
+                "id": "tray_b",
+                "meshes": ["meshes/items/tray_b/hull_000.stl"],
+                "pose": {
+                    "position": [0.72, -0.14, 0.845],
+                    "orientation_xyzw": [float(v) for v in tray_quat],
+                },
+                "scale": [1.0, 1.0, 1.0],
+                "color_rgba": [0.25, 0.72, 0.35, 1.0],
+            },
+        ]
+        yaml_path.write_text(
+            yaml.safe_dump(raw_bundle, sort_keys=False), encoding="utf-8"
+        )
+
+        loader_node = PlanningSceneLoaderNode(
+            parameter_overrides=[
+                Parameter("scene", value="item_cell"),
+                Parameter("scenes_root", value=str(captures_root)),
+                Parameter("republish_period_sec", value=0.2),
+            ]
+        )
+        sub_node = Node("test_planning_scene_items_sub")
+        received_scenes = []
+        volatile_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        sub_node.create_subscription(
+            PlanningScene,
+            "/planning_scene",
+            received_scenes.append,
+            volatile_qos,
+        )
+
+        executor = SingleThreadedExecutor()
+        executor.add_node(loader_node)
+        executor.add_node(sub_node)
+
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not received_scenes:
+                executor.spin_once(timeout_sec=0.05)
+
+            assert received_scenes, "Did not receive /planning_scene with items"
+            scene_msg = received_scenes[-1]
+            co_by_id = {co.id: co for co in scene_msg.world.collision_objects}
+            assert set(co_by_id.keys()) == {
+                "floor",
+                "conveyor_belt",
+                "static_obstacle_000",
+                "static_obstacle_001",
+                "bread_roll",
+                "tray_b",
+            }
+
+            bread_co = co_by_id["bread_roll"]
+            assert bread_co.header.frame_id == "world"
+            assert bread_co.operation == CollisionObject.ADD
+            assert len(bread_co.meshes) == 2
+            assert len(bread_co.mesh_poses) == 2
+            for idx in range(2):
+                assert len(bread_co.meshes[idx].vertices) == 4
+                assert len(bread_co.meshes[idx].triangles) == 4
+                mp = bread_co.mesh_poses[idx].position
+                mq = bread_co.mesh_poses[idx].orientation
+                assert [mp.x, mp.y, mp.z] == pytest.approx(
+                    [0.64, 0.02, 0.855], abs=1e-6
+                )
+                assert np.allclose(
+                    _quat_to_rot_matrix(mq.x, mq.y, mq.z, mq.w),
+                    _quat_to_rot_matrix(*bread_quat),
+                    atol=1e-5,
+                )
+
+            tray_co = co_by_id["tray_b"]
+            assert tray_co.header.frame_id == "world"
+            assert tray_co.operation == CollisionObject.ADD
+            assert len(tray_co.meshes) == 1
+            assert len(tray_co.mesh_poses) == 1
+            tp = tray_co.mesh_poses[0].position
+            tq = tray_co.mesh_poses[0].orientation
+            assert [tp.x, tp.y, tp.z] == pytest.approx([0.72, -0.14, 0.845], abs=1e-6)
+            assert np.allclose(
+                _quat_to_rot_matrix(tq.x, tq.y, tq.z, tq.w),
+                _quat_to_rot_matrix(*tray_quat),
+                atol=1e-5,
+            )
+
+            color_by_id = {oc.id: oc.color for oc in scene_msg.object_colors}
+            assert color_by_id["bread_roll"].r == pytest.approx(0.9, abs=1e-5)
+            assert color_by_id["bread_roll"].g == pytest.approx(0.37, abs=1e-5)
+            assert color_by_id["tray_b"].g == pytest.approx(0.72, abs=1e-5)
+        finally:
+            executor.shutdown()
+            loader_node.destroy_node()
+            sub_node.destroy_node()
+
 
 class TestMoveItSceneBundleAndStlIo:
     """ROS-free tests for MoveIt scene.yaml parsing and STL decoding."""
@@ -461,7 +593,9 @@ class TestMoveItSceneBundleAndStlIo:
             "left_elbow_joint": 1.23,
             "left_knee_joint": 0.41,
         }
-        yaml_path.write_text(yaml.safe_dump(raw_bundle, sort_keys=False), encoding="utf-8")
+        yaml_path.write_text(
+            yaml.safe_dump(raw_bundle, sort_keys=False), encoding="utf-8"
+        )
         bundle_with_joints = load_moveit_scene_bundle(yaml_path)
         assert bundle_with_joints.standing_joints == {
             "left_elbow_joint": pytest.approx(1.23),
@@ -481,3 +615,64 @@ class TestMoveItSceneBundleAndStlIo:
         bad_nan_yaml.write_text(yaml.safe_dump(bad_nan), encoding="utf-8")
         with pytest.raises(ValueError, match="standing_joints"):
             load_moveit_scene_bundle(bad_nan_yaml)
+
+    def test_load_moveit_scene_bundle_parses_and_validates_items(self, tmp_path: Path):
+        from g1_scene_capture.moveit_scene_bundle import (
+            MoveItItemAsset,
+            load_moveit_scene_bundle,
+        )
+
+        captures_root = tmp_path / "captures"
+        moveit_dir, _, _, _ = _create_moveit_bundle_fixture(
+            captures_root, scene_name="items_bundle_cell"
+        )
+        yaml_path = moveit_dir / "scene.yaml"
+        bundle_no_items = load_moveit_scene_bundle(yaml_path)
+        assert bundle_no_items.items == ()
+
+        with open(yaml_path, "r", encoding="utf-8") as handle:
+            raw_bundle = yaml.safe_load(handle)
+
+        raw_bundle["items"] = [
+            {
+                "id": "bread_roll",
+                "meshes": [
+                    "meshes/items/bread_roll/hull_000.stl",
+                    "meshes/items/bread_roll/hull_001.stl",
+                ],
+                "pose": {
+                    "position": [0.64, 0.02, 0.855],
+                    "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
+                },
+                "scale": [1.0, 1.0, 1.0],
+                "color_rgba": [0.9, 0.4, 0.1, 1.0],
+            }
+        ]
+        yaml_path.write_text(
+            yaml.safe_dump(raw_bundle, sort_keys=False), encoding="utf-8"
+        )
+        bundle_with_items = load_moveit_scene_bundle(yaml_path)
+        assert len(bundle_with_items.items) == 1
+        item = bundle_with_items.items[0]
+        assert isinstance(item, MoveItItemAsset)
+        assert item.object_id == "bread_roll"
+        assert item.mesh_files == (
+            Path("meshes/items/bread_roll/hull_000.stl"),
+            Path("meshes/items/bread_roll/hull_001.stl"),
+        )
+        assert item.pose.position == pytest.approx((0.64, 0.02, 0.855))
+        assert item.color_rgba == pytest.approx((0.9, 0.4, 0.1, 1.0))
+
+        bad_empty_meshes = dict(raw_bundle)
+        bad_empty_meshes["items"] = [{"id": "bread_roll", "meshes": []}]
+        bad_yaml = tmp_path / "bad_items_meshes.yaml"
+        bad_yaml.write_text(yaml.safe_dump(bad_empty_meshes), encoding="utf-8")
+        with pytest.raises(ValueError, match="meshes"):
+            load_moveit_scene_bundle(bad_yaml)
+
+        bad_empty_id = dict(raw_bundle)
+        bad_empty_id["items"] = [{"id": "", "meshes": ["meshes/a.stl"]}]
+        bad_id_yaml = tmp_path / "bad_items_id.yaml"
+        bad_id_yaml.write_text(yaml.safe_dump(bad_empty_id), encoding="utf-8")
+        with pytest.raises(ValueError, match="id"):
+            load_moveit_scene_bundle(bad_id_yaml)

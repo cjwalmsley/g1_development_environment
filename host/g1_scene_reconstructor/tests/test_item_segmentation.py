@@ -1,0 +1,435 @@
+"""End-to-end host tests for pickable item segmentation and catalog export."""
+
+import math
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import open3d as o3d
+import pytest
+from scipy.spatial.transform import Rotation
+import trimesh
+import yaml
+
+from tests.fixtures import (
+    create_synthetic_item_raw_capture,
+    create_synthetic_raw_capture,
+)
+
+
+def _build_static_scene(tmp_path: Path, name: str = "cell") -> Path:
+    from g1_scene_reconstructor.pipeline import reconstruct_scene
+    from g1_scene_reconstructor.types import ReconstructionConfig
+
+    capture_dir, _ = create_synthetic_raw_capture(
+        tmp_path / f"raw_static_{name}",
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        include_self_returns=True,
+        include_obstacles=True,
+        volumetric_obstacles=True,
+    )
+    scene_dir = tmp_path / f"scene_{name}"
+    reconstruct_scene(
+        capture_dir,
+        scene_dir,
+        ReconstructionConfig(),
+        scene_name=f"{name}_cell",
+    )
+    return scene_dir
+
+
+def test_reconstruct_item_segments_meshes_and_updates_scene_meta(tmp_path: Path):
+    """reconstruct-item isolates item into watertight visual + CoACD hulls."""
+    from g1_scene_reconstructor.cli import reconstruct_item_main
+    from g1_scene_reconstructor.io import load_scene_meta
+
+    scene_dir = _build_static_scene(tmp_path, name="bread")
+    meta_before = load_scene_meta(scene_dir / "scene_meta.yaml")
+
+    item_capture_dir, item_gt = create_synthetic_item_raw_capture(
+        tmp_path / "raw_item_bread",
+        item_name="bread_roll",
+        item_size_xyz=(0.14, 0.09, 0.07),
+        item_offset_belt_xy=(0.04, -0.02),
+        item_rgb=(230, 95, 35),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+    )
+
+    rc = reconstruct_item_main(
+        [
+            "--capture",
+            str(item_capture_dir),
+            "--scene",
+            str(scene_dir),
+        ]
+    )
+    assert rc == 0
+
+    meta_after = load_scene_meta(scene_dir / "scene_meta.yaml")
+    assert np.allclose(meta_after.T_world_pelvis, meta_before.T_world_pelvis, atol=1e-7)
+    assert meta_after.conveyor_belt.size_xyz == meta_before.conveyor_belt.size_xyz
+    assert "bread_roll" in meta_after.items
+
+    entry = meta_after.items["bread_roll"]
+    assert entry.name == "bread_roll"
+    assert entry.enabled is True
+    assert entry.mass_kg > 0.0
+
+    # Visual mesh exists, is watertight, has positive volume, and carries item RGB.
+    vis_path = scene_dir / entry.visual_mesh
+    assert vis_path.is_file()
+    vis_tm = trimesh.load(str(vis_path), force="mesh")
+    assert isinstance(vis_tm, trimesh.Trimesh)
+    assert vis_tm.is_watertight
+    assert float(vis_tm.volume) > 1e-5
+
+    vis_o3d = o3d.io.read_triangle_mesh(str(vis_path))
+    assert vis_o3d.has_vertex_colors()
+    mean_rgb = np.mean(np.asarray(vis_o3d.vertex_colors), axis=0)
+    expected_rgb = np.array(item_gt.item_rgb, dtype=np.float64) / 255.0
+    assert np.allclose(mean_rgb, expected_rgb, atol=0.15)
+    assert np.allclose(entry.color_rgba[:3], mean_rgb, atol=0.05)
+
+    # CoACD collision hulls exist in both OBJ and STL formats and are convex watertight.
+    assert len(entry.collision_meshes_obj) >= 1
+    assert len(entry.collision_meshes_stl) == len(entry.collision_meshes_obj)
+    for obj_rel, stl_rel in zip(entry.collision_meshes_obj, entry.collision_meshes_stl):
+        obj_p = scene_dir / obj_rel
+        stl_p = scene_dir / stl_rel
+        assert obj_p.is_file() and obj_p.suffix == ".obj"
+        assert stl_p.is_file() and stl_p.suffix == ".stl"
+        for p in (obj_p, stl_p):
+            hull = trimesh.load(str(p), force="mesh")
+            assert isinstance(hull, trimesh.Trimesh)
+            assert hull.is_watertight
+            assert hull.is_convex
+            assert float(hull.volume) > 0.0
+
+    # Resting pose places item centered in XY near ground truth and flush on belt top.
+    pos = np.asarray(entry.resting_pose.position, dtype=np.float64)
+    assert np.linalg.norm(pos[:2] - item_gt.item_center_world[:2]) < 0.025
+    assert np.allclose(entry.size_xyz, item_gt.item_size_xyz, atol=0.025)
+    bottom_z = float(pos[2]) - 0.5 * float(entry.size_xyz[2])
+    assert abs(bottom_z - meta_after.conveyor_belt.top_z_world) < 0.01
+
+    rot_item = Rotation.from_quat(entry.resting_pose.orientation_xyzw).as_matrix()
+    rot_err = Rotation.from_matrix(
+        rot_item.T @ meta_after.conveyor_belt.T_world_belt[:3, :3]
+    ).magnitude()
+    assert rot_err < 1e-4
+
+
+def test_reconstruct_item_supports_multiple_items_meta_path_and_reoverwrite(
+    tmp_path: Path,
+):
+    """Passing scene_meta.yaml directly, adding a 2nd item, and overwriting works."""
+    from g1_scene_reconstructor.cli import reconstruct_item_main
+    from g1_scene_reconstructor.io import load_scene_meta
+
+    scene_dir = _build_static_scene(tmp_path, name="multi")
+    scene_meta_path = scene_dir / "scene_meta.yaml"
+
+    cap_a, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_a",
+        item_name="tray_a",
+        item_size_xyz=(0.20, 0.14, 0.05),
+        item_offset_belt_xy=(-0.05, 0.0),
+        item_rgb=(60, 180, 90),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+    cap_b, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_b",
+        item_name="package_b",
+        item_size_xyz=(0.11, 0.11, 0.09),
+        item_offset_belt_xy=(0.08, 0.03),
+        item_rgb=(210, 180, 40),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(cap_a),
+                "--scene",
+                str(scene_meta_path),
+            ]
+        )
+        == 0
+    )
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(cap_b),
+                "--scene",
+                str(scene_dir),
+                "--item-name",
+                "parcel_b",
+                "--mass",
+                "0.42",
+            ]
+        )
+        == 0
+    )
+
+    meta = load_scene_meta(scene_meta_path)
+    assert set(meta.items.keys()) == {"tray_a", "parcel_b"}
+    assert meta.items["parcel_b"].mass_kg == pytest.approx(0.42)
+
+    # Plant a stale hull file inside tray_a collision dir, then re-run tray_a.
+    stale_stl = scene_dir / "items" / "tray_a" / "meshes" / "collision" / "hull_999.stl"
+    stale_stl.write_text("stale", encoding="utf-8")
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(cap_a),
+                "--scene",
+                str(scene_dir),
+            ]
+        )
+        == 0
+    )
+    assert not stale_stl.exists()
+
+
+def test_reconstruct_item_rejects_empty_belt_and_invalid_names(tmp_path: Path):
+    """Empty item scan and invalid/reserved item names fail loudly."""
+    from g1_scene_reconstructor.item_segmentation import reconstruct_item
+
+    scene_dir = _build_static_scene(tmp_path, name="invalid")
+    empty_cap, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_empty",
+        item_name="ghost",
+        empty_item=True,
+        include_stray_noise=True,
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+
+    with pytest.raises(ValueError, match="No item"):
+        reconstruct_item(empty_cap, scene_dir)
+
+    valid_cap, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_valid",
+        item_name="box",
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+    for bad_name in ("../escape", "floor", "conveyor_belt", "bad name"):
+        with pytest.raises(ValueError):
+            reconstruct_item(valid_cap, scene_dir, item_name=bad_name)
+
+
+def test_export_scene_spawns_items_transports_on_belt_and_renders_rgbd(
+    tmp_path: Path,
+):
+    """export-scene spawns item bodies, steps belt transport, and renders RGB-D."""
+    from g1_scene_reconstructor.cli import export_scene_main, reconstruct_item_main
+    from g1_scene_reconstructor.io import load_scene_meta
+    from g1_scene_reconstructor.mujoco_runner import MujocoSceneRunner
+
+    scene_dir = _build_static_scene(tmp_path, name="mj_item")
+    item_cap, item_gt = create_synthetic_item_raw_capture(
+        tmp_path / "raw_mj_item",
+        item_name="bread_roll",
+        item_size_xyz=(0.14, 0.09, 0.07),
+        item_offset_belt_xy=(0.0, 0.0),
+        item_rgb=(230, 60, 30),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+    )
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(item_cap),
+                "--scene",
+                str(scene_dir),
+                "--mass",
+                "0.32",
+            ]
+        )
+        == 0
+    )
+
+    # First render baseline scene without items (--no-items).
+    assert export_scene_main(["--scene", str(scene_dir), "--no-items"]) == 0
+    with MujocoSceneRunner(scene_dir) as baseline_runner:
+        assert (
+            mujoco.mj_name2id(
+                baseline_runner.model, mujoco.mjtObj.mjOBJ_BODY, "item_bread_roll"
+            )
+            < 0
+        )
+        baseline_frame = baseline_runner.render_rgbd()
+
+    # Now export with the cataloged item spawned.
+    assert export_scene_main(["--scene", str(scene_dir), "--items", "bread_roll"]) == 0
+    meta = load_scene_meta(scene_dir / "scene_meta.yaml")
+    entry = meta.items["bread_roll"]
+
+    with MujocoSceneRunner(scene_dir) as runner:
+        model = runner.model
+        data = runner.data
+        assert len(model.key_qpos[0]) == model.nq
+
+        item_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "item_bread_roll")
+        assert item_bid >= 0
+        assert float(model.body_mass[item_bid]) == pytest.approx(0.32, rel=1e-4)
+
+        vis_gid = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_GEOM, "item_bread_roll_visual"
+        )
+        assert vis_gid >= 0
+        assert model.geom_group[vis_gid] == 1
+        assert model.geom_contype[vis_gid] == 0
+        assert model.geom_conaffinity[vis_gid] == 0
+
+        for idx in range(len(entry.collision_meshes_stl)):
+            col_gid = mujoco.mj_name2id(
+                model, mujoco.mjtObj.mjOBJ_GEOM, f"item_bread_roll_col_{idx:03d}"
+            )
+            assert col_gid >= 0
+            assert model.geom_group[col_gid] == 3
+            assert model.geom_contype[col_gid] > 0
+
+        # Render 848x480 d435_color RGB-D and verify item is visible vs baseline.
+        item_frame = runner.render_rgbd()
+        assert item_frame.rgb.shape == (480, 848, 3)
+        assert item_frame.depth_m.shape == (480, 848)
+        depth_diff = baseline_frame.depth_m - item_frame.depth_m
+        closer_mask = depth_diff > 0.02
+        assert int(np.sum(closer_mask)) > 150
+        # Visible item pixels should reflect the reddish item color more than baseline.
+        item_redness = item_frame.rgb[closer_mask, 0].astype(
+            np.float32
+        ) - item_frame.rgb[closer_mask, 2].astype(np.float32)
+        base_redness = baseline_frame.rgb[closer_mask, 0].astype(
+            np.float32
+        ) - baseline_frame.rgb[closer_mask, 2].astype(np.float32)
+        assert float(np.mean(item_redness)) > float(np.mean(base_redness)) + 20.0
+
+        # Step headless simulation: G1 stays upright, item moves smoothly on belt.
+        pelvis_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
+        pelvis_init = data.xpos[pelvis_id].copy()
+
+        runner.step_duration(0.25)
+        pos_start = data.xpos[item_bid].copy()
+        t_start = float(data.time)
+
+        runner.step_duration(1.25)
+        pos_end = data.xpos[item_bid].copy()
+        t_end = float(data.time)
+
+        assert np.all(np.isfinite(data.qpos))
+        assert np.all(np.isfinite(data.qvel))
+        assert np.allclose(data.xpos[pelvis_id], pelvis_init, atol=1e-6)
+
+        disp = pos_end - pos_start
+        dt = t_end - t_start
+        xy_disp = disp[:2]
+        dist = float(np.linalg.norm(xy_disp))
+        measured_speed = dist / dt
+        expected_speed = float(meta.conveyor_belt.belt_speed_mps)
+        assert abs(measured_speed - abs(expected_speed)) < 0.02
+
+        belt_axis = np.asarray(
+            meta.conveyor_belt.belt_travel_axis[:2], dtype=np.float64
+        )
+        expected_dir = belt_axis / float(np.linalg.norm(belt_axis))
+        actual_dir = xy_disp / dist
+        cos_ang = float(np.clip(np.dot(actual_dir, expected_dir), -1.0, 1.0))
+        assert math.degrees(math.acos(cos_ang)) < 3.0
+
+        expected_z = float(meta.conveyor_belt.top_z_world) + 0.5 * float(
+            entry.size_xyz[2]
+        )
+        assert abs(float(pos_end[2]) - expected_z) < 0.015
+
+
+def test_export_scene_respects_item_selection_and_scene_meta_edits(tmp_path: Path):
+    """Editing enabled/mass_kg/resting_pose in scene_meta.yaml updates MuJoCo XML."""
+    from g1_scene_reconstructor.cli import export_scene_main, reconstruct_item_main
+
+    scene_dir = _build_static_scene(tmp_path, name="mj_edits")
+    cap_a, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_edit_a",
+        item_name="item_a",
+        item_offset_belt_xy=(-0.05, 0.0),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+    cap_b, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_edit_b",
+        item_name="item_b",
+        item_offset_belt_xy=(0.08, 0.0),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+    assert (
+        reconstruct_item_main(["--capture", str(cap_a), "--scene", str(scene_dir)]) == 0
+    )
+    assert (
+        reconstruct_item_main(["--capture", str(cap_b), "--scene", str(scene_dir)]) == 0
+    )
+
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        raw_meta = yaml.safe_load(handle)
+
+    raw_meta["items"]["item_a"]["enabled"] = False
+    raw_meta["items"]["item_b"]["mass_kg"] = 0.75
+    raw_meta["items"]["item_b"]["resting_pose"]["position"][0] += 0.05
+    expected_pos = list(raw_meta["items"]["item_b"]["resting_pose"]["position"])
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+
+    assert export_scene_main(["--scene", str(scene_dir), "--target", "mujoco"]) == 0
+    model = mujoco.MjModel.from_xml_path(str(scene_dir / "mujoco" / "scene.xml"))
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, 0)
+    mujoco.mj_forward(model, data)
+
+    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "item_item_a") < 0
+    bid_b = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "item_item_b")
+    assert bid_b >= 0
+    assert float(model.body_mass[bid_b]) == pytest.approx(0.75, rel=1e-4)
+    assert np.allclose(data.xpos[bid_b], expected_pos, atol=1e-4)
+
+    # Explicit --items overrides enabled=False.
+    assert (
+        export_scene_main(
+            ["--scene", str(scene_dir), "--target", "mujoco", "--items", "item_a"]
+        )
+        == 0
+    )
+    model_override = mujoco.MjModel.from_xml_path(
+        str(scene_dir / "mujoco" / "scene.xml")
+    )
+    assert (
+        mujoco.mj_name2id(model_override, mujoco.mjtObj.mjOBJ_BODY, "item_item_a") >= 0
+    )
+    assert (
+        mujoco.mj_name2id(model_override, mujoco.mjtObj.mjOBJ_BODY, "item_item_b") < 0
+    )

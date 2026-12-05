@@ -19,6 +19,7 @@ from g1_scene_capture.bundle_contract import (
 )
 from g1_scene_capture.moveit_scene_bundle import (
     MoveItBoxPrimitive,
+    MoveItItemAsset,
     MoveItMeshAsset,
     MoveItPose,
     MoveItSceneBundle,
@@ -118,18 +119,11 @@ def _build_box_collision_object(
     return co
 
 
-def _build_mesh_collision_object(
-    mesh_asset: MoveItMeshAsset,
-    bundle_dir: Path,
-    frame_id: str,
-    stamp: Any,
-) -> CollisionObject:
-    """Load an STL asset and convert it into a MoveIt CollisionObject."""
-    stl_path = bundle_dir / mesh_asset.file_rel
+def _load_scaled_mesh_msg(stl_path: Path, scale: Tuple[float, float, float]) -> Mesh:
+    """Load an STL file and convert it into a scaled shape_msgs/Mesh."""
     vertices, faces = load_stl_mesh(stl_path)
-
-    scale = np.asarray(mesh_asset.scale, dtype=np.float64)
-    scaled_verts = vertices * scale
+    scale_arr = np.asarray(scale, dtype=np.float64)
+    scaled_verts = vertices * scale_arr
 
     mesh_msg = Mesh()
     mesh_msg.vertices = [
@@ -138,10 +132,36 @@ def _build_mesh_collision_object(
     mesh_msg.triangles = [
         MeshTriangle(vertex_indices=[int(f[0]), int(f[1]), int(f[2])]) for f in faces
     ]
+    return mesh_msg
 
+
+def _build_mesh_collision_object(
+    mesh_asset: MoveItMeshAsset,
+    bundle_dir: Path,
+    frame_id: str,
+    stamp: Any,
+) -> CollisionObject:
+    """Load an STL asset and convert it into a MoveIt CollisionObject."""
     co = _init_collision_object(mesh_asset.object_id, frame_id, stamp)
-    co.meshes.append(mesh_msg)
+    co.meshes.append(
+        _load_scaled_mesh_msg(bundle_dir / mesh_asset.file_rel, mesh_asset.scale)
+    )
     co.mesh_poses.append(_pose_to_msg(mesh_asset.pose))
+    return co
+
+
+def _build_item_collision_object(
+    item_asset: MoveItItemAsset,
+    bundle_dir: Path,
+    frame_id: str,
+    stamp: Any,
+) -> CollisionObject:
+    """Convert a multi-hull MoveItItemAsset into one named CollisionObject."""
+    co = _init_collision_object(item_asset.object_id, frame_id, stamp)
+    pose_msg = _pose_to_msg(item_asset.pose)
+    for rel_path in item_asset.mesh_files:
+        co.meshes.append(_load_scaled_mesh_msg(bundle_dir / rel_path, item_asset.scale))
+        co.mesh_poses.append(pose_msg)
     return co
 
 
@@ -185,6 +205,13 @@ def build_planning_scene_msg(
         )
         collision_objects.append(co)
         _maybe_append_color(object_colors, co.id, mesh_asset.color_rgba)
+
+    for item_asset in bundle.items:
+        co = _build_item_collision_object(
+            item_asset, resolved_dir, bundle.frame_id, stamp
+        )
+        collision_objects.append(co)
+        _maybe_append_color(object_colors, co.id, item_asset.color_rgba)
 
     scene_msg.world.collision_objects = collision_objects
     scene_msg.object_colors = object_colors

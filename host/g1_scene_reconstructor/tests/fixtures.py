@@ -40,6 +40,19 @@ class SyntheticGroundTruth:
 
 
 @dataclass
+class SyntheticItemGroundTruth:
+    """Ground-truth pose and extents for a synthetic item placed on the belt."""
+
+    item_name: str
+    item_center_world: np.ndarray
+    item_size_xyz: Tuple[float, float, float]
+    item_rotation_world: np.ndarray
+    item_rgb: Tuple[int, int, int]
+    belt_top_z_world: float
+    scene_ground_truth: SyntheticGroundTruth
+
+
+@dataclass
 class SyntheticBeltSpec:
     """Ground-truth conveyor belt pose and dimensions for synthetic fixtures."""
 
@@ -263,9 +276,16 @@ def _urdf_fk(
     return transforms
 
 
-def create_synthetic_raw_capture(
+def _build_synthetic_raw_capture(
     output_dir: Path,
     *,
+    mode: str = "static",
+    scene_name: str = "synthetic_conveyor",
+    item_name: Optional[str] = None,
+    item_center_belt_xy: Tuple[float, float] = (0.0, 0.0),
+    item_size_xyz: Optional[Tuple[float, float, float]] = None,
+    item_rgb: Tuple[int, int, int] = (230, 95, 35),
+    include_stray_noise: bool = False,
     pelvis_pitch_deg: float = 2.5,
     pelvis_roll_deg: float = -1.5,
     pelvis_yaw_deg: float = 0.0,
@@ -283,7 +303,7 @@ def create_synthetic_raw_capture(
     imu_gravity_override: Optional[Tuple[float, float, float]] = None,
     urdf_path: Optional[Path] = None,
     seed: int = 123,
-) -> Tuple[Path, SyntheticGroundTruth]:
+) -> Tuple[Path, SyntheticGroundTruth, Optional[np.ndarray]]:
     """Generate a synthetic raw_capture bundle matching extract_capture output."""
     rng = np.random.default_rng(seed)
     out = Path(output_dir)
@@ -441,6 +461,37 @@ def create_synthetic_raw_capture(
         )
         world_clouds.append(crossbar_pts_world)
 
+    item_center_world: Optional[np.ndarray] = None
+    item_world_pts: Optional[np.ndarray] = None
+    if item_size_xyz is not None:
+        item_local = _sample_box_surface((0.0, 0.0, 0.0), item_size_xyz, step=0.008)
+        item_center_local_belt = np.array(
+            [
+                float(item_center_belt_xy[0]),
+                float(item_center_belt_xy[1]),
+                0.5 * float(item_size_xyz[2]),
+            ],
+            dtype=np.float64,
+        )
+        item_center_world = belt_center_world + r_belt @ item_center_local_belt
+        item_world_pts = (item_local @ r_belt.T + item_center_world).astype(np.float32)
+        world_clouds.append(item_world_pts)
+
+    if include_stray_noise:
+        stray_local = np.array(
+            [
+                [0.35, 0.12, 0.25],
+                [0.36, 0.12, 0.25],
+                [0.35, 0.13, 0.25],
+                [0.35, 0.12, 0.26],
+                [-0.35, -0.10, 0.18],
+            ],
+            dtype=np.float64,
+        )
+        world_clouds.append(
+            (stray_local @ r_belt.T + belt_center_world).astype(np.float32)
+        )
+
     lidar_env_pelvis = _transform_points(
         np.concatenate(world_clouds, axis=0), t_pelvis_world
     )
@@ -537,6 +588,19 @@ def create_synthetic_raw_capture(
                 np.tile(np.array([90, 90, 95], dtype=np.uint8), (len(rail_d_world), 1))
             )
 
+    if item_world_pts is not None and item_size_xyz is not None:
+        item_dense_local = _sample_box_surface(
+            (0.0, 0.0, 0.0), item_size_xyz, step=0.004
+        )
+        assert item_center_world is not None
+        item_dense_world = (item_dense_local @ r_belt.T + item_center_world).astype(
+            np.float64
+        )
+        rgbd_world_parts.append(item_dense_world)
+        rgbd_color_parts.append(
+            np.tile(np.array(item_rgb, dtype=np.uint8), (len(item_dense_world), 1))
+        )
+
     rgbd_pts_world = np.concatenate(rgbd_world_parts, axis=0)
     rgbd_cols_arr = np.concatenate(rgbd_color_parts, axis=0)
     pts_cam = _transform_points(rgbd_pts_world, t_cam_true_world).astype(np.float64)
@@ -602,9 +666,9 @@ def create_synthetic_raw_capture(
 
     metadata = {
         "schema_version": 1,
-        "mode": "static",
-        "scene_name": "synthetic_conveyor",
-        "item_name": None,
+        "mode": mode,
+        "scene_name": scene_name,
+        "item_name": item_name,
         "root_frame": "pelvis",
         "depth_source": "aligned",
         "camera_intrinsics": {
@@ -667,4 +731,118 @@ def create_synthetic_raw_capture(
         side_rail_points_world=rail_pts_world,
         cabinet_points_world=cabinet_pts_world,
     )
+    return out, gt, item_center_world
+
+
+def create_synthetic_raw_capture(
+    output_dir: Path,
+    *,
+    pelvis_pitch_deg: float = 2.5,
+    pelvis_roll_deg: float = -1.5,
+    pelvis_yaw_deg: float = 0.0,
+    belt_center_xy: Tuple[float, float] = (0.65, 0.05),
+    belt_top_z: float = 0.82,
+    belt_length: float = 1.20,
+    belt_width: float = 0.45,
+    belt_yaw_deg: float = 78.0,
+    belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    rgbd_perturbation_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    include_self_returns: bool = True,
+    include_obstacles: bool = True,
+    volumetric_obstacles: bool = False,
+    imu_gravity_override: Optional[Tuple[float, float, float]] = None,
+    urdf_path: Optional[Path] = None,
+    seed: int = 123,
+) -> Tuple[Path, SyntheticGroundTruth]:
+    """Generate a synthetic raw_capture bundle matching extract_capture output."""
+    out, gt, _ = _build_synthetic_raw_capture(
+        output_dir,
+        pelvis_pitch_deg=pelvis_pitch_deg,
+        pelvis_roll_deg=pelvis_roll_deg,
+        pelvis_yaw_deg=pelvis_yaw_deg,
+        belt_center_xy=belt_center_xy,
+        belt_top_z=belt_top_z,
+        belt_length=belt_length,
+        belt_width=belt_width,
+        belt_yaw_deg=belt_yaw_deg,
+        belt_rgb=belt_rgb,
+        rgbd_perturbation_xyz=rgbd_perturbation_xyz,
+        rgbd_perturbation_rpy_deg=rgbd_perturbation_rpy_deg,
+        include_self_returns=include_self_returns,
+        include_obstacles=include_obstacles,
+        volumetric_obstacles=volumetric_obstacles,
+        imu_gravity_override=imu_gravity_override,
+        urdf_path=urdf_path,
+        seed=seed,
+    )
     return out, gt
+
+
+def create_synthetic_item_raw_capture(
+    output_dir: Path,
+    *,
+    item_name: str = "bread_roll",
+    item_size_xyz: Tuple[float, float, float] = (0.14, 0.09, 0.07),
+    item_offset_belt_xy: Tuple[float, float] = (0.0, 0.0),
+    item_rgb: Tuple[int, int, int] = (230, 95, 35),
+    include_stray_noise: bool = True,
+    empty_item: bool = False,
+    pelvis_pitch_deg: float = 2.5,
+    pelvis_roll_deg: float = -1.5,
+    pelvis_yaw_deg: float = 0.0,
+    belt_center_xy: Tuple[float, float] = (0.65, 0.05),
+    belt_top_z: float = 0.82,
+    belt_length: float = 1.20,
+    belt_width: float = 0.45,
+    belt_yaw_deg: float = 78.0,
+    belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    include_self_returns: bool = True,
+    include_obstacles: bool = True,
+    volumetric_obstacles: bool = True,
+    urdf_path: Optional[Path] = None,
+    seed: int = 456,
+) -> Tuple[Path, SyntheticItemGroundTruth]:
+    """Generate a synthetic item raw_capture bundle with an object on the belt."""
+    out, gt, item_center_world = _build_synthetic_raw_capture(
+        output_dir,
+        mode="item",
+        scene_name="synthetic_conveyor",
+        item_name=item_name,
+        item_center_belt_xy=item_offset_belt_xy,
+        item_size_xyz=None if empty_item else item_size_xyz,
+        item_rgb=item_rgb,
+        include_stray_noise=include_stray_noise,
+        pelvis_pitch_deg=pelvis_pitch_deg,
+        pelvis_roll_deg=pelvis_roll_deg,
+        pelvis_yaw_deg=pelvis_yaw_deg,
+        belt_center_xy=belt_center_xy,
+        belt_top_z=belt_top_z,
+        belt_length=belt_length,
+        belt_width=belt_width,
+        belt_yaw_deg=belt_yaw_deg,
+        belt_rgb=belt_rgb,
+        include_self_returns=include_self_returns,
+        include_obstacles=include_obstacles,
+        volumetric_obstacles=volumetric_obstacles,
+        urdf_path=urdf_path,
+        seed=seed,
+    )
+    r_belt = Rotation.from_euler("z", math.radians(belt_yaw_deg)).as_matrix()
+    resolved_center = (
+        item_center_world
+        if item_center_world is not None
+        else np.array(
+            [belt_center_xy[0], belt_center_xy[1], belt_top_z], dtype=np.float64
+        )
+    )
+    item_gt = SyntheticItemGroundTruth(
+        item_name=item_name,
+        item_center_world=resolved_center,
+        item_size_xyz=item_size_xyz,
+        item_rotation_world=r_belt,
+        item_rgb=item_rgb,
+        belt_top_z_world=belt_top_z,
+        scene_ground_truth=gt,
+    )
+    return out, item_gt
