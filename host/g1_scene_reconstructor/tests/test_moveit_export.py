@@ -531,3 +531,46 @@ def test_moveit_export_includes_items_selection_cleanup_and_obj_fallback(
         assert stl_p.is_file() and stl_p.suffix == ".stl"
         loaded = trimesh.load(str(stl_p), force="mesh")
         assert isinstance(loaded, trimesh.Trimesh) and len(loaded.faces) > 0
+
+
+def test_moveit_export_rejects_invalid_item_names_from_scene_meta(tmp_path: Path):
+    """Manually edited reserved or path-traversal item names fail on MoveIt export."""
+    import pytest
+
+    from g1_scene_reconstructor.moveit_export import export_moveit_scene
+
+    scene_dir = _build_reconstructed_scene(
+        tmp_path, name="moveit_invalid_item", include_obstacles=True
+    )
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        orig_raw = yaml.safe_load(handle)
+
+    dummy_stl = scene_dir / "items" / "dummy" / "meshes" / "collision" / "hull_000.stl"
+    dummy_stl.parent.mkdir(parents=True, exist_ok=True)
+    trimesh.creation.box(extents=[0.1, 0.1, 0.1]).export(str(dummy_stl))
+
+    base_item = {
+        "visual_mesh": "items/dummy/meshes/visual.obj",
+        "collision_meshes_obj": [],
+        "collision_meshes_stl": ["items/dummy/meshes/collision/hull_000.stl"],
+        "resting_pose": {
+            "position": [0.65, 0.05, 0.85],
+            "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
+        },
+        "size_xyz": [0.1, 0.1, 0.1],
+    }
+
+    for bad_key, extra in (
+        ("static_obstacle_000", {}),
+        ("../escape", {}),
+        ("valid_key", {"name": "../escape"}),
+        ("valid_key", {"name": "static_obstacle_000"}),
+    ):
+        patched = dict(orig_raw)
+        patched["items"] = {bad_key: {**base_item, **extra}}
+        with open(meta_path, "w", encoding="utf-8") as handle:
+            yaml.safe_dump(patched, handle, sort_keys=False)
+
+        with pytest.raises(ValueError):
+            export_moveit_scene(scene_dir)

@@ -16,7 +16,7 @@ from g1_scene_reconstructor.io import (
     OBSTACLE_VISUAL_REL_PATH,
     cleanup_obstacle_mesh_outputs,
     save_obstacle_collision_hulls,
-    save_obstacle_visual_obj,
+    save_visual_obj,
 )
 from g1_scene_reconstructor.types import (
     CoacdConfig,
@@ -53,11 +53,20 @@ _VOXEL_FACE_DEFS: Tuple[
 )
 
 
-def _normalize_colors(colors: Optional[np.ndarray], count: int) -> np.ndarray:
+def normalize_point_colors(colors: Optional[np.ndarray], count: int) -> np.ndarray:
     """Return clipped (count, 3) float64 RGB colors with neutral gray fallback."""
     if colors is not None and len(colors) == count:
         return np.clip(np.asarray(colors, dtype=np.float64), 0.0, 1.0)
     return np.full((count, 3), 0.65, dtype=np.float64)
+
+
+def o3d_mesh_to_trimesh(mesh: o3d.geometry.TriangleMesh) -> trimesh.Trimesh:
+    """Convert an Open3D TriangleMesh into a Trimesh for geometry checks."""
+    return trimesh.Trimesh(
+        vertices=np.asarray(mesh.vertices, dtype=np.float64),
+        faces=np.asarray(mesh.triangles, dtype=np.int64),
+        process=True,
+    )
 
 
 def _cleanup_triangle_mesh(mesh: o3d.geometry.TriangleMesh) -> None:
@@ -82,7 +91,7 @@ def subtract_fitted_primitives(
     if len(pts) == 0:
         return ObstacleCloud.empty()
 
-    cols = _normalize_colors(colors, len(pts))
+    cols = normalize_point_colors(colors, len(pts))
 
     floor_mask = pts[:, 2] <= float(floor_z) + float(cfg.floor_margin_m)
     belt_mask = conveyor_belt.contains_points(
@@ -245,7 +254,7 @@ def _build_cluster_voxel_surface_mesh(
     )
 
 
-def _finalize_visual_mesh(
+def finalize_visual_mesh(
     mesh: o3d.geometry.TriangleMesh,
     fallback_points: np.ndarray,
     fallback_colors: np.ndarray,
@@ -286,18 +295,14 @@ def decimate_visual_mesh(
         decimated = mesh.simplify_quadric_decimation(
             target_number_of_triangles=decimated_target
         )
-        decimated = _finalize_visual_mesh(decimated, fallback_points, fallback_colors)
+        decimated = finalize_visual_mesh(decimated, fallback_points, fallback_colors)
         if len(decimated.triangles) >= 4:
             if not require_watertight:
                 return decimated
-            tm_dec = trimesh.Trimesh(
-                vertices=np.asarray(decimated.vertices, dtype=np.float64),
-                faces=np.asarray(decimated.triangles, dtype=np.int64),
-                process=True,
-            )
+            tm_dec = o3d_mesh_to_trimesh(decimated)
             if tm_dec.is_watertight and abs(float(tm_dec.volume)) > 0.0:
                 return decimated
-    return _finalize_visual_mesh(mesh, fallback_points, fallback_colors)
+    return finalize_visual_mesh(mesh, fallback_points, fallback_colors)
 
 
 def reconstruct_obstacle_surface_meshes(
@@ -312,7 +317,7 @@ def reconstruct_obstacle_surface_meshes(
     if len(pts) < min_required:
         return ObstacleSurfaceMeshes.empty()
 
-    cols = _normalize_colors(colors, len(pts))
+    cols = normalize_point_colors(colors, len(pts))
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts)
@@ -394,7 +399,7 @@ def reconstruct_obstacle_surface_meshes(
             min_triangles=cfg.visual_min_triangles,
         )
     else:
-        visual_mesh = _finalize_visual_mesh(combined_visual, pts, cols)
+        visual_mesh = finalize_visual_mesh(combined_visual, pts, cols)
 
     return ObstacleSurfaceMeshes(
         visual_mesh=visual_mesh,
@@ -403,7 +408,7 @@ def reconstruct_obstacle_surface_meshes(
     )
 
 
-def _build_convex_hull_trimesh(vertices: np.ndarray) -> Optional[trimesh.Trimesh]:
+def build_convex_hull_trimesh(vertices: np.ndarray) -> Optional[trimesh.Trimesh]:
     """Build an outward-oriented convex Trimesh via SciPy ConvexHull, or None."""
     pts = np.asarray(vertices, dtype=np.float64)
     if len(pts) < 4:
@@ -491,7 +496,7 @@ def decompose_mesh_coacd(
             continue
         tm = trimesh.Trimesh(vertices=pv, faces=pf, process=True)
         if not tm.is_convex or not tm.is_watertight:
-            repaired = _build_convex_hull_trimesh(
+            repaired = build_convex_hull_trimesh(
                 np.asarray(tm.vertices, dtype=np.float64)
             )
             if repaired is None:
@@ -541,9 +546,7 @@ def reconstruct_static_obstacles(
     if surface_meshes.visual_mesh is None or not surface_meshes.cluster_meshes:
         return StaticObstacleMeshResult.empty(obstacle_cloud)
 
-    saved_visual_path = save_obstacle_visual_obj(
-        surface_meshes.visual_mesh, visual_path
-    )
+    saved_visual_path = save_visual_obj(surface_meshes.visual_mesh, visual_path)
 
     all_hulls: List[trimesh.Trimesh] = []
     for cluster_mesh in surface_meshes.cluster_meshes:

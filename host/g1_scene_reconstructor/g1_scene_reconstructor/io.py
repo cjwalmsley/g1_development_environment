@@ -1,7 +1,6 @@
 """On-disk bundle loaders and YAML/PLY serialization helpers."""
 
 from pathlib import Path
-import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -15,13 +14,12 @@ from g1_scene_reconstructor.types import (
     RawCapture,
     RgbdFrame,
     SceneMeta,
+    validate_item_name,
 )
 
 SUPPORTED_RAW_CAPTURE_SCHEMA = 1
 OBSTACLE_VISUAL_REL_PATH = Path("meshes") / "static_obstacles_visual.obj"
 OBSTACLE_COLLISION_REL_DIR = Path("meshes") / "collision"
-_ITEM_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-_RESERVED_ITEM_NAMES = frozenset({"floor", "conveyor_belt"})
 
 
 def load_raw_capture(capture_dir: Path | str) -> RawCapture:
@@ -175,7 +173,7 @@ def cleanup_obstacle_mesh_outputs(output_dir: Path | str) -> None:
                 stale.unlink()
 
 
-def save_obstacle_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) -> Path:
+def save_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) -> Path:
     """Write colored visual OBJ without triggering Open3D triangle-normal warnings."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -194,20 +192,9 @@ def save_obstacle_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) 
     return out_path
 
 
-def validate_item_name(item_name: str) -> str:
-    """Validate and return a safe catalog item identifier."""
-    cleaned = str(item_name).strip()
-    if not cleaned or not _ITEM_NAME_PATTERN.match(cleaned):
-        raise ValueError(
-            f"Invalid item_name '{item_name}'; "
-            "expected pattern ^[A-Za-z0-9][A-Za-z0-9_-]*$"
-        )
-    if cleaned in _RESERVED_ITEM_NAMES:
-        raise ValueError(
-            f"Item name '{cleaned}' is reserved "
-            f"(cannot be one of {sorted(_RESERVED_ITEM_NAMES)})"
-        )
-    return cleaned
+def save_obstacle_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) -> Path:
+    """Backward-compatible alias for save_visual_obj."""
+    return save_visual_obj(mesh, path)
 
 
 def resolve_scene_meta_path(scene_dir_or_meta: Path | str) -> Tuple[Path, Path]:

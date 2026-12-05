@@ -17,29 +17,44 @@ from g1_scene_reconstructor.io import (
     load_scene_meta,
     resolve_scene_meta_path,
     save_collision_hulls,
-    save_obstacle_visual_obj,
     save_scene_meta,
+    save_visual_obj,
     validate_item_name,
 )
 from g1_scene_reconstructor.kinematics import compute_g1_link_transforms
 from g1_scene_reconstructor.obstacle_mesh import (
-    _build_convex_hull_trimesh,
-    _finalize_visual_mesh,
-    _normalize_colors,
+    build_convex_hull_trimesh,
     build_filled_voxel_grid,
     build_voxel_surface_mesh_from_occupied,
     decimate_visual_mesh,
     decompose_mesh_coacd,
+    finalize_visual_mesh,
+    normalize_point_colors,
+    o3d_mesh_to_trimesh,
     voxelize_colored_points,
 )
 from g1_scene_reconstructor.types import (
-    CoacdConfig,
     ConveyorBeltBox,
     ItemCatalogEntry,
     ItemPose,
     ItemReconstructionConfig,
     ItemReconstructionResult,
 )
+
+
+@dataclass
+class SegmentedItem:
+    """Stateless in-memory item segmentation result in world frame."""
+
+    visual_mesh: o3d.geometry.TriangleMesh
+    collision_hulls: List[trimesh.Trimesh]
+    resting_pose: ItemPose
+    size_xyz: Tuple[float, float, float]
+    color_rgba: Tuple[float, float, float, float]
+    cropped_point_count: int
+    cluster_point_count: int
+    candidate_cluster_count: int
+    visual_is_watertight: bool
 
 
 @dataclass(frozen=True)
@@ -51,15 +66,6 @@ class _ClusterCandidate:
     xy_distance: float
     rounded_centroid: Tuple[float, float, float]
     mask: np.ndarray
-
-
-def _o3d_mesh_to_trimesh(mesh: o3d.geometry.TriangleMesh) -> trimesh.Trimesh:
-    """Convert an Open3D TriangleMesh into a Trimesh for watertightness checks."""
-    return trimesh.Trimesh(
-        vertices=np.asarray(mesh.vertices, dtype=np.float64),
-        faces=np.asarray(mesh.triangles, dtype=np.int64),
-        process=True,
-    )
 
 
 def _resolve_voxel_grid_pinches(
@@ -104,10 +110,8 @@ def _crop_points_above_belt(
     if len(pts) == 0:
         return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
 
-    cols = _normalize_colors(colors, len(pts))
-    r_wb = np.asarray(belt.T_world_belt[:3, :3], dtype=np.float64)
-    belt_top_center = belt.top_center_world()
-    local_pts = (pts - belt_top_center) @ r_wb
+    cols = normalize_point_colors(colors, len(pts))
+    local_pts = belt.world_to_belt_top(pts)
     sx, sy, _ = belt.size_xyz
     mask = (
         (np.abs(local_pts[:, 0]) <= 0.5 * float(sx) + float(cfg.belt_xy_margin_m))
@@ -271,13 +275,76 @@ def _build_watertight_item_mesh(
             require_watertight=True,
         )
     else:
-        mesh = _finalize_visual_mesh(mesh, centered_pts, cluster_cols)
+        mesh = finalize_visual_mesh(mesh, centered_pts, cluster_cols)
 
-    tm_final = _o3d_mesh_to_trimesh(mesh)
+    tm_final = o3d_mesh_to_trimesh(mesh)
     if not tm_final.is_watertight:
         raise ValueError("Reconstructed item visual mesh is not watertight")
 
     return mesh, local_origin, size_xyz
+
+
+def segment_item_above_belt(
+    points_world: np.ndarray,
+    colors: Optional[np.ndarray],
+    conveyor_belt: ConveyorBeltBox,
+    config: Optional[ItemReconstructionConfig] = None,
+) -> SegmentedItem:
+    """Segment a colored item above the belt into watertight visual mesh and hulls."""
+    cfg = config or ItemReconstructionConfig()
+    cropped_pts, cropped_cols = _crop_points_above_belt(
+        points_world, colors, conveyor_belt, cfg
+    )
+    cluster_pts, cluster_cols, candidate_count = _select_item_cluster(
+        cropped_pts, cropped_cols, cfg
+    )
+    visual_mesh, local_origin_belt_top, size_xyz = _build_watertight_item_mesh(
+        cluster_pts, cluster_cols, cfg
+    )
+
+    hulls = decompose_mesh_coacd(visual_mesh, coacd_config=cfg.coacd)
+    if not hulls:
+        fallback_hull = build_convex_hull_trimesh(
+            np.asarray(visual_mesh.vertices, dtype=np.float64)
+        )
+        if fallback_hull is None:
+            raise ValueError(
+                "CoACD and convex-hull fallback produced 0 valid collision hulls "
+                "for segmented item"
+            )
+        hulls = [fallback_hull]
+
+    r_wb = np.asarray(conveyor_belt.T_world_belt[:3, :3], dtype=np.float64)
+    resting_pos_world = conveyor_belt.belt_top_to_world(local_origin_belt_top)
+    resting_quat_xyzw = Rotation.from_matrix(r_wb).as_quat()
+
+    mean_rgb = np.mean(np.asarray(visual_mesh.vertex_colors, dtype=np.float64), axis=0)
+    mean_rgb = np.clip(mean_rgb, 0.0, 1.0)
+    color_rgba = (float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2]), 1.0)
+
+    return SegmentedItem(
+        visual_mesh=visual_mesh,
+        collision_hulls=hulls,
+        resting_pose=ItemPose(
+            position=(
+                float(resting_pos_world[0]),
+                float(resting_pos_world[1]),
+                float(resting_pos_world[2]),
+            ),
+            orientation_xyzw=(
+                float(resting_quat_xyzw[0]),
+                float(resting_quat_xyzw[1]),
+                float(resting_quat_xyzw[2]),
+                float(resting_quat_xyzw[3]),
+            ),
+        ),
+        size_xyz=size_xyz,
+        color_rgba=color_rgba,
+        cropped_point_count=int(len(cropped_pts)),
+        cluster_point_count=int(len(cluster_pts)),
+        candidate_cluster_count=int(candidate_count),
+        visual_is_watertight=True,
+    )
 
 
 def reconstruct_item(
@@ -314,57 +381,20 @@ def reconstruct_item(
         fused.fused_points_pelvis, scene_meta.T_world_pelvis, dtype=np.float64
     )
 
-    cropped_pts, cropped_cols = _crop_points_above_belt(
-        pts_world, fused.fused_colors, scene_meta.conveyor_belt, cfg
+    segmented = segment_item_above_belt(
+        pts_world,
+        fused.fused_colors,
+        scene_meta.conveyor_belt,
+        config=cfg,
     )
-    cluster_pts, cluster_cols, candidate_count = _select_item_cluster(
-        cropped_pts, cropped_cols, cfg
-    )
-
-    visual_mesh, local_origin_belt_top, size_xyz = _build_watertight_item_mesh(
-        cluster_pts, cluster_cols, cfg
-    )
-
-    hulls = decompose_mesh_coacd(
-        visual_mesh,
-        coacd_config=CoacdConfig(
-            input_max_triangles=cfg.coacd_input_max_triangles,
-            threshold=cfg.coacd_threshold,
-            max_convex_hull=cfg.coacd_max_convex_hull,
-            preprocess_resolution=cfg.coacd_preprocess_resolution,
-            max_ch_vertex=cfg.coacd_max_ch_vertex,
-            seed=cfg.coacd_seed,
-            min_hull_volume_m3=cfg.min_hull_volume_m3,
-        ),
-    )
-    if not hulls:
-        fallback_hull = _build_convex_hull_trimesh(
-            np.asarray(visual_mesh.vertices, dtype=np.float64)
-        )
-        if fallback_hull is None:
-            raise ValueError(
-                "CoACD and convex-hull fallback produced 0 valid collision hulls "
-                f"for '{resolved_item_name}'"
-            )
-        hulls = [fallback_hull]
 
     cleanup_item_mesh_outputs(scene_dir, resolved_item_name)
     item_dir = scene_dir / "items" / resolved_item_name
     meshes_dir = item_dir / "meshes"
-    visual_mesh_path = save_obstacle_visual_obj(visual_mesh, meshes_dir / "visual.obj")
+    visual_mesh_path = save_visual_obj(segmented.visual_mesh, meshes_dir / "visual.obj")
     col_obj_paths, col_stl_paths = save_collision_hulls(
-        hulls, meshes_dir / "collision", stem_prefix="hull"
+        segmented.collision_hulls, meshes_dir / "collision", stem_prefix="hull"
     )
-
-    belt = scene_meta.conveyor_belt
-    r_wb = np.asarray(belt.T_world_belt[:3, :3], dtype=np.float64)
-    belt_top_center = belt.top_center_world()
-    resting_pos_world = belt_top_center + r_wb @ local_origin_belt_top
-    resting_quat_xyzw = Rotation.from_matrix(r_wb).as_quat()
-
-    mean_rgb = np.mean(np.asarray(visual_mesh.vertex_colors, dtype=np.float64), axis=0)
-    mean_rgb = np.clip(mean_rgb, 0.0, 1.0)
-    color_rgba = (float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2]), 1.0)
 
     entry = ItemCatalogEntry(
         name=resolved_item_name,
@@ -375,27 +405,15 @@ def reconstruct_item(
         collision_meshes_stl=[
             p.relative_to(scene_dir).as_posix() for p in col_stl_paths
         ],
-        resting_pose=ItemPose(
-            position=(
-                float(resting_pos_world[0]),
-                float(resting_pos_world[1]),
-                float(resting_pos_world[2]),
-            ),
-            orientation_xyzw=(
-                float(resting_quat_xyzw[0]),
-                float(resting_quat_xyzw[1]),
-                float(resting_quat_xyzw[2]),
-                float(resting_quat_xyzw[3]),
-            ),
-        ),
-        size_xyz=size_xyz,
+        resting_pose=segmented.resting_pose,
+        size_xyz=segmented.size_xyz,
         mass_kg=resolved_mass,
         friction=(
             float(cfg.default_friction[0]),
             float(cfg.default_friction[1]),
             float(cfg.default_friction[2]),
         ),
-        color_rgba=color_rgba,
+        color_rgba=segmented.color_rgba,
         enabled=True,
     )
     scene_meta.items[resolved_item_name] = entry
@@ -410,10 +428,10 @@ def reconstruct_item(
         visual_mesh_path=visual_mesh_path,
         collision_obj_paths=col_obj_paths,
         collision_stl_paths=col_stl_paths,
-        cropped_point_count=int(len(cropped_pts)),
-        cluster_point_count=int(len(cluster_pts)),
-        candidate_cluster_count=int(candidate_count),
-        visual_triangle_count=int(len(visual_mesh.triangles)),
-        collision_hull_count=int(len(hulls)),
-        visual_is_watertight=True,
+        cropped_point_count=segmented.cropped_point_count,
+        cluster_point_count=segmented.cluster_point_count,
+        candidate_cluster_count=segmented.candidate_cluster_count,
+        visual_triangle_count=int(len(segmented.visual_mesh.triangles)),
+        collision_hull_count=len(segmented.collision_hulls),
+        visual_is_watertight=segmented.visual_is_watertight,
     )

@@ -3,9 +3,47 @@
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
+
+_ITEM_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_RESERVED_ITEM_NAMES = frozenset({"floor", "conveyor_belt"})
+_RESERVED_ITEM_PREFIXES = ("static_obstacle_",)
+
+
+def _parse_finite_floats(
+    raw: Any, expected_len: int, field_name: str
+) -> Tuple[float, ...]:
+    """Parse and validate a fixed-length sequence of finite floats."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != expected_len:
+        raise ValueError(f"{field_name} must be a {expected_len}-element sequence")
+    values = tuple(float(v) for v in raw)
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError(f"{field_name} must contain finite numbers")
+    return values
+
+
+def validate_item_name(item_name: str) -> str:
+    """Validate and return a safe catalog item identifier."""
+    cleaned = str(item_name).strip()
+    if not cleaned or not _ITEM_NAME_PATTERN.match(cleaned):
+        raise ValueError(
+            f"Invalid item_name '{item_name}'; "
+            "expected pattern ^[A-Za-z0-9][A-Za-z0-9_-]*$"
+        )
+    if cleaned in _RESERVED_ITEM_NAMES:
+        raise ValueError(
+            f"Item name '{cleaned}' is reserved "
+            f"(cannot be one of {sorted(_RESERVED_ITEM_NAMES)})"
+        )
+    if any(cleaned.startswith(prefix) for prefix in _RESERVED_ITEM_PREFIXES):
+        raise ValueError(
+            f"Item name '{cleaned}' uses a reserved prefix "
+            f"{_RESERVED_ITEM_PREFIXES}"
+        )
+    return cleaned
 
 
 @dataclass
@@ -291,6 +329,26 @@ class ConveyorBeltBox:
         t_wb = np.asarray(self.T_world_belt, dtype=np.float64)
         return np.asarray((pts - t_wb[:3, 3]) @ t_wb[:3, :3], dtype=np.float64)
 
+    def world_to_belt_top(self, points_world: np.ndarray) -> np.ndarray:
+        """Transform (3,) or (N, 3) world points into the belt-top frame."""
+        pts = np.asarray(points_world, dtype=np.float64)
+        if pts.ndim == 1:
+            return np.asarray(self.world_to_belt_top(pts[None, :])[0], dtype=np.float64)
+        if len(pts) == 0:
+            return np.empty((0, 3), dtype=np.float64)
+        r_wb = np.asarray(self.T_world_belt[:3, :3], dtype=np.float64)
+        return np.asarray((pts - self.top_center_world()) @ r_wb, dtype=np.float64)
+
+    def belt_top_to_world(self, points_belt_top: np.ndarray) -> np.ndarray:
+        """Transform (3,) or (N, 3) belt-top points into the world frame."""
+        pts = np.asarray(points_belt_top, dtype=np.float64)
+        if pts.ndim == 1:
+            return np.asarray(self.belt_top_to_world(pts[None, :])[0], dtype=np.float64)
+        if len(pts) == 0:
+            return np.empty((0, 3), dtype=np.float64)
+        r_wb = np.asarray(self.T_world_belt[:3, :3], dtype=np.float64)
+        return np.asarray(self.top_center_world() + pts @ r_wb.T, dtype=np.float64)
+
     def contains_points(
         self,
         points_world: np.ndarray,
@@ -364,23 +422,16 @@ class ItemPose:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ItemPose":
         """Construct and validate ItemPose from a parsed YAML dictionary."""
-        raw_pos = data.get("position")
-        if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) != 3:
-            raise ValueError("ItemPose.position must be a 3-element sequence")
-        pos = tuple(float(v) for v in raw_pos)
-        if not all(math.isfinite(v) for v in pos):
-            raise ValueError("ItemPose.position must contain finite numbers")
-
-        raw_quat = data.get("orientation_xyzw", (0.0, 0.0, 0.0, 1.0))
-        if not isinstance(raw_quat, (list, tuple)) or len(raw_quat) != 4:
-            raise ValueError("ItemPose.orientation_xyzw must be a 4-element sequence")
-        quat = [float(v) for v in raw_quat]
-        if not all(math.isfinite(v) for v in quat):
-            raise ValueError("ItemPose.orientation_xyzw must contain finite numbers")
-        norm = math.sqrt(sum(v * v for v in quat))
+        pos = _parse_finite_floats(data.get("position"), 3, "ItemPose.position")
+        quat_raw = _parse_finite_floats(
+            data.get("orientation_xyzw", (0.0, 0.0, 0.0, 1.0)),
+            4,
+            "ItemPose.orientation_xyzw",
+        )
+        norm = math.sqrt(sum(v * v for v in quat_raw))
         if norm <= 1e-12:
             raise ValueError("ItemPose.orientation_xyzw must have non-zero norm")
-        quat = [v / norm for v in quat]
+        quat = tuple(v / norm for v in quat_raw)
         return cls(
             position=(pos[0], pos[1], pos[2]),
             orientation_xyzw=(quat[0], quat[1], quat[2], quat[3]),
@@ -421,36 +472,61 @@ class ItemCatalogEntry:
         """Construct and validate ItemCatalogEntry from a parsed YAML mapping."""
         if not isinstance(data, Mapping):
             raise ValueError(f"Item '{name}' entry must be a mapping")
+        validated_name = validate_item_name(name)
+        if "name" in data and data["name"] is not None:
+            nested_name = validate_item_name(str(data["name"]))
+            if nested_name != validated_name:
+                raise ValueError(
+                    f"Item '{validated_name}' nested name '{nested_name}' "
+                    "does not match catalog key"
+                )
         pose_raw = data.get("resting_pose")
         if not isinstance(pose_raw, Mapping):
-            raise ValueError(f"Item '{name}' resting_pose must be a mapping")
+            raise ValueError(f"Item '{validated_name}' resting_pose must be a mapping")
 
-        raw_size = data.get("size_xyz")
-        if not isinstance(raw_size, (list, tuple)) or len(raw_size) != 3:
-            raise ValueError(f"Item '{name}' size_xyz must be a 3-element sequence")
-        size_xyz = (float(raw_size[0]), float(raw_size[1]), float(raw_size[2]))
-        if not all(math.isfinite(v) and v > 0.0 for v in size_xyz):
-            raise ValueError(f"Item '{name}' size_xyz dimensions must be positive")
+        size_vals = _parse_finite_floats(
+            data.get("size_xyz"), 3, f"Item '{validated_name}' size_xyz"
+        )
+        if any(v <= 0.0 for v in size_vals):
+            raise ValueError(
+                f"Item '{validated_name}' size_xyz dimensions must be positive"
+            )
+        size_xyz = (size_vals[0], size_vals[1], size_vals[2])
 
         mass_kg = float(data.get("mass_kg", 0.25))
         if not math.isfinite(mass_kg) or mass_kg <= 0.0:
-            raise ValueError(f"Item '{name}' mass_kg must be positive and finite")
+            raise ValueError(
+                f"Item '{validated_name}' mass_kg must be positive and finite"
+            )
 
-        raw_fric = data.get("friction", (1.0, 0.005, 0.0001))
-        if not isinstance(raw_fric, (list, tuple)) or len(raw_fric) != 3:
-            raise ValueError(f"Item '{name}' friction must be a 3-element sequence")
-        friction = (float(raw_fric[0]), float(raw_fric[1]), float(raw_fric[2]))
-        if not all(math.isfinite(v) and v >= 0.0 for v in friction):
-            raise ValueError(f"Item '{name}' friction values must be non-negative")
+        fric_vals = _parse_finite_floats(
+            data.get("friction", (1.0, 0.005, 0.0001)),
+            3,
+            f"Item '{validated_name}' friction",
+        )
+        if any(v < 0.0 for v in fric_vals):
+            raise ValueError(
+                f"Item '{validated_name}' friction values must be non-negative"
+            )
+        friction = (fric_vals[0], fric_vals[1], fric_vals[2])
 
         raw_rgba = data.get("color_rgba", (0.85, 0.72, 0.45, 1.0))
         if not isinstance(raw_rgba, (list, tuple)) or len(raw_rgba) not in (3, 4):
-            raise ValueError(f"Item '{name}' color_rgba must be 3 or 4 floats")
-        rgba_vals = [float(v) for v in raw_rgba]
-        if len(rgba_vals) == 3:
-            rgba_vals.append(1.0)
-        if not all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in rgba_vals):
-            raise ValueError(f"Item '{name}' color_rgba values must be in [0, 1]")
+            raise ValueError(
+                f"Item '{validated_name}' color_rgba must be 3 or 4 floats"
+            )
+        rgba_parsed = _parse_finite_floats(
+            raw_rgba, len(raw_rgba), f"Item '{validated_name}' color_rgba"
+        )
+        rgba_vals = (
+            rgba_parsed
+            if len(rgba_parsed) == 4
+            else (rgba_parsed[0], rgba_parsed[1], rgba_parsed[2], 1.0)
+        )
+        if any(v < 0.0 or v > 1.0 for v in rgba_vals):
+            raise ValueError(
+                f"Item '{validated_name}' color_rgba values must be in [0, 1]"
+            )
 
         raw_obj = data.get("collision_meshes_obj") or []
         raw_stl = data.get("collision_meshes_stl") or []
@@ -462,7 +538,7 @@ class ItemCatalogEntry:
             raise ValueError(f"Item '{name}' visual_mesh must be non-empty")
 
         return cls(
-            name=str(data.get("name", name)),
+            name=validated_name,
             visual_mesh=visual_mesh,
             collision_meshes_obj=[str(p) for p in raw_obj],
             collision_meshes_stl=[str(p) for p in raw_stl],
@@ -528,9 +604,14 @@ class SceneMeta:
             raise ValueError("standing_joints must be a mapping")
         if not isinstance(items_raw, dict):
             raise ValueError("items must be a mapping")
-        parsed_items = {
-            str(k): ItemCatalogEntry.from_dict(str(k), v) for k, v in items_raw.items()
-        }
+        parsed_items: Dict[str, ItemCatalogEntry] = {}
+        for k, v in items_raw.items():
+            entry = ItemCatalogEntry.from_dict(str(k), v)
+            if entry.name in parsed_items:
+                raise ValueError(
+                    f"Duplicate item key '{entry.name}' in scene_meta.yaml items"
+                )
+            parsed_items[entry.name] = entry
         return cls(
             schema_version=int(data["schema_version"]),
             scene_name=str(data["scene_name"]),
@@ -743,13 +824,17 @@ class ItemReconstructionConfig:
     visual_target_triangles: int = 4000
     visual_decimation_ratio: float = 0.5
     visual_min_triangles: int = 100
-    coacd_input_max_triangles: int = 2000
-    coacd_threshold: float = 0.05
-    coacd_max_convex_hull: int = 8
-    coacd_preprocess_resolution: int = 40
-    coacd_max_ch_vertex: int = 256
-    coacd_seed: int = 42
-    min_hull_volume_m3: float = 1e-8
+    coacd: CoacdConfig = field(
+        default_factory=lambda: CoacdConfig(
+            input_max_triangles=2000,
+            threshold=0.05,
+            max_convex_hull=8,
+            preprocess_resolution=40,
+            max_ch_vertex=256,
+            seed=42,
+            min_hull_volume_m3=1e-8,
+        )
+    )
     default_mass_kg: float = 0.25
     default_friction: Tuple[float, float, float] = (1.0, 0.005, 0.0001)
 

@@ -21,10 +21,15 @@ from g1_scene_reconstructor.io import (
     save_obstacle_visual_obj,
     save_point_cloud_ply,
     save_scene_meta,
+    save_visual_obj,
     select_scene_items,
     validate_item_name,
 )
-from g1_scene_reconstructor.item_segmentation import reconstruct_item
+from g1_scene_reconstructor.item_segmentation import (
+    SegmentedItem,
+    reconstruct_item,
+    segment_item_above_belt,
+)
 from g1_scene_reconstructor.kinematics import (
     compute_ankle_sole_points_pelvis,
     compute_g1_link_transforms,
@@ -126,6 +131,7 @@ __all__ = [
     "RgbdRenderFrame",
     "RoiBounds",
     "SceneMeta",
+    "SegmentedItem",
     "SelfFilterConfig",
     "StaticObstacleMeshResult",
     "__version__",
@@ -163,6 +169,8 @@ __all__ = [
     "save_obstacle_visual_obj",
     "save_point_cloud_ply",
     "save_scene_meta",
+    "save_visual_obj",
+    "segment_item_above_belt",
     "select_scene_items",
     "subtract_fitted_primitives",
     "transfer_rgb_to_lidar",

@@ -433,3 +433,240 @@ def test_export_scene_respects_item_selection_and_scene_meta_edits(tmp_path: Pat
     assert (
         mujoco.mj_name2id(model_override, mujoco.mjtObj.mjOBJ_BODY, "item_item_b") < 0
     )
+
+
+def test_validate_item_name_and_invalid_catalog_entries(tmp_path: Path):
+    """validate_item_name and SceneMeta loading reject unsafe or reserved names."""
+    from g1_scene_reconstructor.io import load_scene_meta, validate_item_name
+    from g1_scene_reconstructor.types import ItemCatalogEntry, SceneMeta
+
+    assert validate_item_name("bread_roll") == "bread_roll"
+    assert validate_item_name("static_obstacle") == "static_obstacle"
+
+    for bad_name in (
+        "static_obstacle_000",
+        "static_obstacle_custom",
+        "static_obstacle_",
+        "floor",
+        "conveyor_belt",
+        "../escape",
+        "bad name",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            validate_item_name(bad_name)
+
+    base_entry_data = {
+        "visual_mesh": "items/bread_roll/meshes/visual.obj",
+        "collision_meshes_obj": ["items/bread_roll/meshes/collision/hull_000.obj"],
+        "collision_meshes_stl": ["items/bread_roll/meshes/collision/hull_000.stl"],
+        "resting_pose": {
+            "position": [0.6, 0.0, 0.85],
+            "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
+        },
+        "size_xyz": [0.1, 0.1, 0.06],
+        "mass_kg": 0.25,
+        "friction": [1.0, 0.005, 0.0001],
+        "color_rgba": [0.8, 0.4, 0.2, 1.0],
+        "enabled": True,
+    }
+
+    parsed_ok = ItemCatalogEntry.from_dict(
+        "bread_roll", {**base_entry_data, "name": "bread_roll"}
+    )
+    assert parsed_ok.name == "bread_roll"
+
+    for bad_key in ("../escape", "floor", "conveyor_belt", "static_obstacle_000"):
+        with pytest.raises(ValueError):
+            ItemCatalogEntry.from_dict(bad_key, base_entry_data)
+
+    for bad_nested in ("../escape", "other_item"):
+        with pytest.raises(ValueError):
+            ItemCatalogEntry.from_dict(
+                "bread_roll", {**base_entry_data, "name": bad_nested}
+            )
+
+    # Malformed or non-finite numeric fields must fail validation.
+    for field_patch in (
+        {"resting_pose": {"position": [0.6, float("nan"), 0.85]}},
+        {"resting_pose": {"position": [0.6, 0.0], "orientation_xyzw": [0, 0, 0, 1]}},
+        {"resting_pose": {"position": [0.6, 0.0, 0.85], "orientation_xyzw": [0, 0, 0]}},
+        {"size_xyz": [0.1, -0.1, 0.06]},
+        {"friction": [1.0, float("inf"), 0.0]},
+        {"color_rgba": [0.5, 1.5, 0.2, 1.0]},
+    ):
+        with pytest.raises(ValueError):
+            ItemCatalogEntry.from_dict("bread_roll", {**base_entry_data, **field_patch})
+
+    # SceneMeta.from_dict rejects duplicate normalized keys and invalid keys.
+    scene_dir = _build_static_scene(tmp_path, name="invalid_cat")
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        raw_meta = yaml.safe_load(handle)
+
+    raw_meta["items"] = {" bread_roll ": base_entry_data, "bread_roll": base_entry_data}
+    with pytest.raises(ValueError, match="Duplicate"):
+        SceneMeta.from_dict(raw_meta)
+
+    raw_meta["items"] = {"static_obstacle_000": base_entry_data}
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+    with pytest.raises(ValueError):
+        load_scene_meta(meta_path)
+
+
+def test_conveyor_belt_box_belt_top_frame_round_trip():
+    """ConveyorBeltBox converts 1D, 2D, and empty points to/from belt-top frame."""
+    from g1_scene_reconstructor.types import ConveyorBeltBox
+
+    t_wb = np.eye(4, dtype=np.float64)
+    t_wb[:3, :3] = Rotation.from_euler("z", 90.0, degrees=True).as_matrix()
+    t_wb[:3, 3] = np.array([1.0, 2.0, 0.70], dtype=np.float64)
+    belt = ConveyorBeltBox(
+        T_world_belt=t_wb,
+        size_xyz=(1.0, 0.4, 0.05),
+        top_z_world=0.80,
+        belt_travel_axis=[0.0, 1.0, 0.0],
+        belt_speed_mps=0.10,
+        inlier_count=100,
+    )
+
+    world_pts = np.array(
+        [
+            [1.0, 2.0, 0.80],
+            [1.0, 2.1, 0.85],
+            [1.2, 2.0, 0.78],
+        ],
+        dtype=np.float64,
+    )
+    expected_local = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.05],
+            [0.0, -0.2, -0.02],
+        ],
+        dtype=np.float64,
+    )
+
+    local_2d = belt.world_to_belt_top(world_pts)
+    assert local_2d.shape == (3, 3)
+    assert np.allclose(local_2d, expected_local, atol=1e-7)
+
+    roundtrip_2d = belt.belt_top_to_world(local_2d)
+    assert roundtrip_2d.shape == (3, 3)
+    assert np.allclose(roundtrip_2d, world_pts, atol=1e-7)
+
+    local_1d = belt.world_to_belt_top(world_pts[1])
+    assert local_1d.shape == (3,)
+    assert np.allclose(local_1d, expected_local[1], atol=1e-7)
+
+    roundtrip_1d = belt.belt_top_to_world(local_1d)
+    assert roundtrip_1d.shape == (3,)
+    assert np.allclose(roundtrip_1d, world_pts[1], atol=1e-7)
+
+    empty = np.empty((0, 3), dtype=np.float64)
+    assert belt.world_to_belt_top(empty).shape == (0, 3)
+    assert belt.belt_top_to_world(empty).shape == (0, 3)
+
+
+def test_segment_item_above_belt_in_memory_and_coacd_config():
+    """segment_item_above_belt segments a colored item in memory using nested coacd."""
+    from g1_scene_reconstructor import SegmentedItem, segment_item_above_belt
+    from g1_scene_reconstructor.types import CoacdConfig, ItemReconstructionConfig
+    from tests.fixtures import SyntheticBeltSpec
+
+    default_cfg = ItemReconstructionConfig()
+    assert default_cfg.coacd == CoacdConfig(
+        input_max_triangles=2000,
+        threshold=0.05,
+        max_convex_hull=8,
+        preprocess_resolution=40,
+        max_ch_vertex=256,
+        seed=42,
+        min_hull_volume_m3=1e-8,
+    )
+
+    belt_rot = Rotation.from_euler("z", 78.0, degrees=True).as_matrix()
+    belt_spec = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.20,
+        width=0.45,
+        top_z=0.82,
+        rotation=belt_rot,
+    )
+    belt = belt_spec.to_conveyor_belt_box()
+
+    # Sample belt-top plane points and an item box resting on top of the belt.
+    bx, by = np.meshgrid(np.linspace(-0.5, 0.5, 30), np.linspace(-0.2, 0.2, 16))
+    belt_pts_local = np.column_stack([bx.ravel(), by.ravel(), np.zeros(bx.size)])
+    belt_cols = np.tile(np.array([0.1, 0.1, 0.15]), (len(belt_pts_local), 1))
+
+    item_size = np.array([0.14, 0.09, 0.07], dtype=np.float64)
+    item_offset_xy = np.array([0.04, -0.02], dtype=np.float64)
+    item_center_local = np.array(
+        [item_offset_xy[0], item_offset_xy[1], 0.5 * item_size[2]]
+    )
+    ix = np.linspace(-0.5 * item_size[0], 0.5 * item_size[0], 24)
+    iy = np.linspace(-0.5 * item_size[1], 0.5 * item_size[1], 16)
+    iz = np.linspace(0.01, item_size[2], 12)
+    grid_x, grid_y, grid_z = np.meshgrid(ix, iy, iz)
+    item_pts_local = np.column_stack(
+        [
+            grid_x.ravel() + item_center_local[0],
+            grid_y.ravel() + item_center_local[1],
+            grid_z.ravel(),
+        ]
+    )
+    expected_rgb = np.array([0.85, 0.30, 0.15], dtype=np.float64)
+    item_cols = np.tile(expected_rgb, (len(item_pts_local), 1))
+
+    belt_only_world = belt.belt_top_to_world(belt_pts_local)
+    with pytest.raises(ValueError, match="No item"):
+        segment_item_above_belt(belt_only_world, belt_cols, belt)
+
+    all_world = belt.belt_top_to_world(np.vstack([belt_pts_local, item_pts_local]))
+    all_cols = np.vstack([belt_cols, item_cols])
+
+    cfg = ItemReconstructionConfig(
+        coacd=CoacdConfig(
+            input_max_triangles=1500,
+            threshold=0.05,
+            max_convex_hull=4,
+            preprocess_resolution=32,
+            max_ch_vertex=128,
+            seed=42,
+            min_hull_volume_m3=1e-8,
+        )
+    )
+    segmented = segment_item_above_belt(all_world, all_cols, belt, config=cfg)
+    assert isinstance(segmented, SegmentedItem)
+    assert segmented.visual_is_watertight is True
+    assert segmented.cropped_point_count >= segmented.cluster_point_count > 0
+    assert segmented.candidate_cluster_count >= 1
+
+    vis_tm = trimesh.Trimesh(
+        vertices=np.asarray(segmented.visual_mesh.vertices, dtype=np.float64),
+        faces=np.asarray(segmented.visual_mesh.triangles, dtype=np.int64),
+        process=True,
+    )
+    assert vis_tm.is_watertight
+    assert float(vis_tm.volume) > 1e-5
+    assert np.allclose(segmented.color_rgba[:3], expected_rgb, atol=0.10)
+    assert segmented.color_rgba[3] == 1.0
+
+    assert 1 <= len(segmented.collision_hulls) <= 4
+    for hull in segmented.collision_hulls:
+        assert hull.is_watertight
+        assert hull.is_convex
+        assert float(hull.volume) > 0.0
+
+    expected_world_xy = belt.belt_top_to_world(item_center_local)[:2]
+    pos = np.asarray(segmented.resting_pose.position, dtype=np.float64)
+    assert np.linalg.norm(pos[:2] - expected_world_xy) < 0.025
+    assert np.allclose(segmented.size_xyz, item_size, atol=0.025)
+    bottom_z = float(pos[2]) - 0.5 * float(segmented.size_xyz[2])
+    assert abs(bottom_z - belt.top_z_world) < 0.01
+
+    rot_item = Rotation.from_quat(segmented.resting_pose.orientation_xyzw).as_matrix()
+    rot_err = Rotation.from_matrix(rot_item.T @ belt.T_world_belt[:3, :3]).magnitude()
+    assert rot_err < 1e-4
