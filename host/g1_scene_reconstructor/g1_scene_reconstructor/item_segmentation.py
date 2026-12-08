@@ -311,7 +311,12 @@ def _fit_robust_belt_plane(
             required = max(1, int(min_below_points))
             n_below = int(np.sum(residuals < -below_thr))
             n_above = int(np.sum(residuals > below_thr))
-            if n_below >= required and n_above < required:
+            plane_shifted = abs(float(d)) > 2.0 * dist_thr
+            if (
+                n_below >= required
+                and n_above < required
+                and (plane_shifted or n_below > 0.5 * inlier_count)
+            ):
                 return None
 
         return _BeltPlane(
@@ -324,6 +329,23 @@ def _fit_robust_belt_plane(
     return None
 
 
+def _xy_bbox_mask(
+    points: np.ndarray,
+    xy_min: np.ndarray,
+    xy_max: np.ndarray,
+    margin: float,
+) -> np.ndarray:
+    """Return boolean mask of points inside [xy_min - margin, xy_max + margin]."""
+    m = float(margin)
+    return np.asarray(
+        (points[:, 0] >= float(xy_min[0]) - m)
+        & (points[:, 0] <= float(xy_max[0]) + m)
+        & (points[:, 1] >= float(xy_min[1]) - m)
+        & (points[:, 1] <= float(xy_max[1]) + m),
+        dtype=bool,
+    )
+
+
 def _fit_local_plane_around_cluster(
     belt_xy_pts: np.ndarray,
     cluster_pts: np.ndarray,
@@ -333,20 +355,11 @@ def _fit_local_plane_around_cluster(
     """Fit a local belt plane to belt-surface points surrounding an item cluster."""
     xy_min = np.min(cluster_pts[:, :2], axis=0)
     xy_max = np.max(cluster_pts[:, :2], axis=0)
-    radius = float(plane_cfg.local_radius_m)
-    excl = float(plane_cfg.item_exclude_margin_m)
-
-    in_outer = (
-        (belt_xy_pts[:, 0] >= xy_min[0] - radius)
-        & (belt_xy_pts[:, 0] <= xy_max[0] + radius)
-        & (belt_xy_pts[:, 1] >= xy_min[1] - radius)
-        & (belt_xy_pts[:, 1] <= xy_max[1] + radius)
+    in_outer = _xy_bbox_mask(
+        belt_xy_pts, xy_min, xy_max, float(plane_cfg.local_radius_m)
     )
-    in_inner = (
-        (belt_xy_pts[:, 0] >= xy_min[0] - excl)
-        & (belt_xy_pts[:, 0] <= xy_max[0] + excl)
-        & (belt_xy_pts[:, 1] >= xy_min[1] - excl)
-        & (belt_xy_pts[:, 1] <= xy_max[1] + excl)
+    in_inner = _xy_bbox_mask(
+        belt_xy_pts, xy_min, xy_max, float(plane_cfg.item_exclude_margin_m)
     )
     coarse_h = coarse_plane.signed_heights(belt_xy_pts)
     in_band = np.abs(coarse_h) <= float(plane_cfg.z_band_m)
@@ -433,14 +446,14 @@ def _crop_points_above_plane(
     )
 
 
-def _select_item_cluster(
+def _rank_item_clusters(
     local_pts: np.ndarray,
     local_cols: np.ndarray,
     cfg: ItemReconstructionConfig,
     *,
     heights: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray, int]:
-    """Denoise cropped above-belt points and isolate the target item via DBSCAN."""
+) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], int]:
+    """Denoise cropped above-belt points and rank DBSCAN clusters."""
     min_required = max(1, int(cfg.dbscan_min_points), int(cfg.min_cluster_points))
     if len(local_pts) < min_required:
         raise ValueError(
@@ -515,8 +528,24 @@ def _select_item_cluster(
     pool.sort(
         key=lambda item: (-item.point_count, item.xy_distance, item.rounded_centroid)
     )
-    winner_mask = pool[0].mask
-    return local_pts[winner_mask], local_cols[winner_mask], len(candidates)
+    ranked = [(local_pts[item.mask], local_cols[item.mask]) for item in pool]
+    return ranked, len(candidates)
+
+
+def _crop_and_rank_clusters(
+    belt_top_pts: np.ndarray,
+    colors: np.ndarray,
+    plane: _BeltPlane,
+    cfg: ItemReconstructionConfig,
+) -> Tuple[np.ndarray, List[Tuple[np.ndarray, np.ndarray]], int]:
+    """Crop belt_top points above plane and return ranked clusters."""
+    cropped_pts, cropped_cols, cropped_h = _crop_points_above_plane(
+        belt_top_pts, colors, plane, cfg
+    )
+    ranked, candidate_count = _rank_item_clusters(
+        cropped_pts, cropped_cols, cfg, heights=cropped_h
+    )
+    return cropped_pts, ranked, candidate_count
 
 
 def _build_watertight_item_mesh(
@@ -623,12 +652,10 @@ def segment_item_above_belt(
     lp_cfg = cfg.local_belt_plane
     if not lp_cfg.enabled:
         active_plane = _BeltPlane.global_flat()
-        cropped_pts, cropped_cols, cropped_h = _crop_points_above_plane(
+        cropped_pts, ranked_clusters, candidate_count = _crop_and_rank_clusters(
             belt_xy_pts, belt_xy_cols, active_plane, cfg
         )
-        cluster_pts, cluster_cols, candidate_count = _select_item_cluster(
-            cropped_pts, cropped_cols, cfg, heights=cropped_h
-        )
+        cluster_pts, cluster_cols = ranked_clusters[0]
     else:
         band_mask = np.abs(belt_xy_pts[:, 2]) <= float(lp_cfg.z_band_m)
         coarse_plane = _fit_robust_belt_plane(
@@ -640,47 +667,55 @@ def segment_item_above_belt(
         if coarse_plane is None:
             coarse_plane = _BeltPlane.global_flat()
 
-        stage1_pts, stage1_cols, stage1_h = _crop_points_above_plane(
+        coarse_cropped_pts, coarse_ranked, coarse_cand_count = _crop_and_rank_clusters(
             belt_xy_pts, belt_xy_cols, coarse_plane, cfg
         )
-        init_pts, init_cols, init_cand_count = _select_item_cluster(
-            stage1_pts, stage1_cols, cfg, heights=stage1_h
-        )
+        probe_limit = 1 if coarse_plane.is_local else 5
+        resolved = False
+        for cand_pts, cand_cols in coarse_ranked[:probe_limit]:
+            local_plane = _fit_local_plane_around_cluster(
+                belt_xy_pts, cand_pts, coarse_plane, lp_cfg
+            )
+            if local_plane is not None:
+                xy_min = np.min(cand_pts[:, :2], axis=0)
+                xy_max = np.max(cand_pts[:, :2], axis=0)
+                win_mask = _xy_bbox_mask(
+                    belt_xy_pts, xy_min, xy_max, float(lp_cfg.local_radius_m)
+                )
+                try:
+                    cropped_pts, local_ranked, candidate_count = (
+                        _crop_and_rank_clusters(
+                            belt_xy_pts[win_mask],
+                            belt_xy_cols[win_mask],
+                            local_plane,
+                            cfg,
+                        )
+                    )
+                except ValueError:
+                    continue
+                cluster_pts, cluster_cols = local_ranked[0]
+                active_plane = local_plane
+                resolved = True
+                break
 
-        local_plane = _fit_local_plane_around_cluster(
-            belt_xy_pts, init_pts, coarse_plane, lp_cfg
-        )
-        if local_plane is not None:
-            xy_min = np.min(init_pts[:, :2], axis=0)
-            xy_max = np.max(init_pts[:, :2], axis=0)
-            radius = float(lp_cfg.local_radius_m)
-            win_mask = (
-                (belt_xy_pts[:, 0] >= xy_min[0] - radius)
-                & (belt_xy_pts[:, 0] <= xy_max[0] + radius)
-                & (belt_xy_pts[:, 1] >= xy_min[1] - radius)
-                & (belt_xy_pts[:, 1] <= xy_max[1] + radius)
-            )
-            cropped_pts, cropped_cols, cropped_h = _crop_points_above_plane(
-                belt_xy_pts[win_mask], belt_xy_cols[win_mask], local_plane, cfg
-            )
-            cluster_pts, cluster_cols, candidate_count = _select_item_cluster(
-                cropped_pts, cropped_cols, cfg, heights=cropped_h
-            )
-            active_plane = local_plane
-        else:
             active_plane = _BeltPlane.global_flat()
             if coarse_plane.is_local:
-                cropped_pts, cropped_cols, cropped_h = _crop_points_above_plane(
+                cropped_pts, fallback_ranked, candidate_count = _crop_and_rank_clusters(
                     belt_xy_pts, belt_xy_cols, active_plane, cfg
                 )
-                cluster_pts, cluster_cols, candidate_count = _select_item_cluster(
-                    cropped_pts, cropped_cols, cfg, heights=cropped_h
-                )
+                cluster_pts, cluster_cols = fallback_ranked[0]
             else:
-                cropped_pts = stage1_pts
-                cluster_pts = init_pts
-                cluster_cols = init_cols
-                candidate_count = init_cand_count
+                cropped_pts = coarse_cropped_pts
+                cluster_pts = cand_pts
+                cluster_cols = cand_cols
+                candidate_count = coarse_cand_count
+            resolved = True
+            break
+
+        if not resolved:
+            raise ValueError(
+                "No item points above belt after local belt-plane cropping"
+            )
 
     leveled_cluster_pts = _level_points_to_canonical_belt_top(cluster_pts, active_plane)
     visual_mesh, local_origin_belt_top, size_xyz = _build_watertight_item_mesh(

@@ -1044,6 +1044,44 @@ def test_segment_item_above_tilted_and_warped_belt_recovers_small_item():
     assert np.allclose(seg_warped.color_rgba[:3], sponge_rgb, atol=0.10)
     assert np.allclose(seg_warped.size_xyz, sponge_size, atol=0.010)
 
+    # Strongly warped belt (>25 mm bow so global plane falls back) carrying a small
+    # sponge on the low side while the far end rises above +20 mm with more points.
+    strong_z = 0.032 * (bx.ravel() / 0.55) ** 2 + 0.055 * (bx.ravel() + 0.25)
+    strong_z -= float(np.median(strong_z))
+    belt_strong_warp = np.column_stack([bx.ravel(), by.ravel(), strong_z])
+    strong_dx = -0.25
+    strong_dz = (
+        0.032 * (strong_dx / 0.55) ** 2
+        + 0.055 * (strong_dx + 0.25)
+        - float(
+            np.median(0.032 * (bx.ravel() / 0.55) ** 2 + 0.055 * (bx.ravel() + 0.25))
+        )
+    )
+    strong_slope = 2.0 * 0.032 * strong_dx / (0.55**2) + 0.055
+    strong_rot = Rotation.from_euler("y", -math.atan(strong_slope)).as_matrix()
+    sponge_sw = sponge_w_local @ strong_rot.T + np.array([strong_dx, 0.0, strong_dz])
+    seg_strong = segment_item_above_belt(
+        belt.belt_top_to_world(np.vstack([belt_strong_warp, sponge_sw])),
+        np.vstack([belt_cols, sponge_w_cols]),
+        belt,
+        config=ItemReconstructionConfig(belt_z_margin_m=0.008),
+    )
+    assert seg_strong.local_belt_plane_used is True
+    assert np.allclose(seg_strong.color_rgba[:3], sponge_rgb, atol=0.10)
+    assert np.allclose(seg_strong.size_xyz, sponge_size, atol=0.010)
+
+    # Tilted belt with roller/frame points 3 cm underneath (no item) still rejects.
+    rx, ry = np.meshgrid(np.linspace(-0.4, 0.4, 16), np.linspace(-0.15, 0.15, 5))
+    roller_pts = np.column_stack([rx.ravel(), ry.ravel(), np.full(rx.size, -0.03)])
+    roller_tilted = roller_pts @ tilt_rot.T
+    roller_cols = np.tile(np.array([0.2, 0.2, 0.2]), (len(roller_tilted), 1))
+    with pytest.raises(ValueError, match="No item"):
+        segment_item_above_belt(
+            belt.belt_top_to_world(np.vstack([belt_tilted, roller_tilted])),
+            np.vstack([belt_cols, roller_cols]),
+            belt,
+        )
+
 
 def test_segment_item_above_belt_local_plane_disable_fallbacks_and_validation():
     """Local belt-plane handles disable, fallback, and validation."""
@@ -1284,6 +1322,15 @@ def test_reconstruct_item_cli_local_belt_plane_and_mujoco_resting_stability(
     assert np.allclose(entry.size_xyz, sponge_size, atol=0.010)
     expected_rgb = np.array(item_gt.item_rgb, dtype=np.float64) / 255.0
     assert np.allclose(entry.color_rgba[:3], expected_rgb, atol=0.15)
+
+    max_tilt_entry = meta.items["sponge_max_tilt"]
+    assert np.allclose(max_tilt_entry.size_xyz, sponge_size, atol=0.010)
+    assert np.allclose(max_tilt_entry.color_rgba[:3], expected_rgb, atol=0.15)
+
+    no_local_entry = meta.items["sponge_no_local"]
+    assert max(no_local_entry.size_xyz) > 0.20 or not np.allclose(
+        no_local_entry.color_rgba[:3], expected_rgb, atol=0.15
+    )
 
     # Canonical flat resting pose: bottom_z == belt.top_z_world and zero tilt artifact.
     pos = np.asarray(entry.resting_pose.position, dtype=np.float64)

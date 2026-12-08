@@ -276,6 +276,27 @@ def _urdf_fk(
     return transforms
 
 
+def _belt_rotation_matrix(
+    belt_yaw_deg: float,
+    belt_tilt_pitch_deg: float = 0.0,
+    belt_tilt_roll_deg: float = 0.0,
+) -> np.ndarray:
+    """Compute belt-to-world 3x3 rotation matrix from yaw and optional pitch/roll."""
+    if belt_tilt_pitch_deg != 0.0 or belt_tilt_roll_deg != 0.0:
+        return np.asarray(
+            Rotation.from_euler(
+                "ZYX",
+                [belt_yaw_deg, belt_tilt_pitch_deg, belt_tilt_roll_deg],
+                degrees=True,
+            ).as_matrix(),
+            dtype=np.float64,
+        )
+    return np.asarray(
+        Rotation.from_euler("z", math.radians(belt_yaw_deg)).as_matrix(),
+        dtype=np.float64,
+    )
+
+
 def _build_synthetic_raw_capture(
     output_dir: Path,
     *,
@@ -380,15 +401,9 @@ def _build_synthetic_raw_capture(
     ).astype(np.float32)
 
     # 2. Rotated conveyor belt top surface in world.
-    belt_yaw_rad = math.radians(belt_yaw_deg)
-    if belt_tilt_pitch_deg != 0.0 or belt_tilt_roll_deg != 0.0:
-        r_belt = Rotation.from_euler(
-            "ZYX",
-            [belt_yaw_deg, belt_tilt_pitch_deg, belt_tilt_roll_deg],
-            degrees=True,
-        ).as_matrix()
-    else:
-        r_belt = Rotation.from_euler("z", belt_yaw_rad).as_matrix()
+    r_belt = _belt_rotation_matrix(
+        belt_yaw_deg, belt_tilt_pitch_deg, belt_tilt_roll_deg
+    )
     bx = np.linspace(-belt_length / 2.0, belt_length / 2.0, 60)
     by = np.linspace(-belt_width / 2.0, belt_width / 2.0, 30)
     bxx, byy = np.meshgrid(bx, by)
@@ -730,7 +745,7 @@ def _build_synthetic_raw_capture(
         belt_top_z_world=belt_top_z,
         belt_length_x=belt_length,
         belt_width_y=belt_width,
-        belt_yaw_rad=belt_yaw_rad,
+        belt_yaw_rad=math.radians(belt_yaw_deg),
         belt_rgb=belt_rgb,
         shoulder_self_return_points_pelvis=shoulder_pts,
         torso_arm_self_return_points_pelvis=torso_arm_pts,
@@ -843,14 +858,9 @@ def create_synthetic_item_raw_capture(
         urdf_path=urdf_path,
         seed=seed,
     )
-    if belt_tilt_pitch_deg != 0.0 or belt_tilt_roll_deg != 0.0:
-        r_belt = Rotation.from_euler(
-            "ZYX",
-            [belt_yaw_deg, belt_tilt_pitch_deg, belt_tilt_roll_deg],
-            degrees=True,
-        ).as_matrix()
-    else:
-        r_belt = Rotation.from_euler("z", math.radians(belt_yaw_deg)).as_matrix()
+    r_belt = _belt_rotation_matrix(
+        belt_yaw_deg, belt_tilt_pitch_deg, belt_tilt_roll_deg
+    )
     resolved_center = (
         item_center_world
         if item_center_world is not None
