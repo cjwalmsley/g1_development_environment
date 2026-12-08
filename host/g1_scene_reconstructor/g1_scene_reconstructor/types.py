@@ -800,6 +800,22 @@ class MujocoExportResult:
     spawned_item_names: List[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class LocalBeltPlaneConfig:
+    """Parameters for robust local belt-plane fitting and fallback."""
+
+    enabled: bool = True
+    z_band_m: float = 0.10
+    local_radius_m: float = 0.25
+    item_exclude_margin_m: float = 0.015
+    ransac_distance_threshold_m: float = 0.007
+    ransac_iterations: int = 500
+    min_inliers: int = 50
+    min_xy_span_m: float = 0.08
+    max_tilt_deg: float = 10.0
+    seed: int = 42
+
+
 @dataclass
 class ItemReconstructionConfig:
     """Parameters for above-belt item segmentation, meshing, and CoACD."""
@@ -835,6 +851,7 @@ class ItemReconstructionConfig:
             min_hull_volume_m3=1e-8,
         )
     )
+    local_belt_plane: LocalBeltPlaneConfig = field(default_factory=LocalBeltPlaneConfig)
     default_mass_kg: float = 0.25
     default_friction: Tuple[float, float, float] = (1.0, 0.005, 0.0001)
 
@@ -857,6 +874,9 @@ class ItemReconstructionResult:
     visual_triangle_count: int
     collision_hull_count: int
     visual_is_watertight: bool
+    local_belt_plane_used: bool = False
+    local_belt_plane_tilt_deg: float = 0.0
+    local_belt_plane_inlier_count: int = 0
 
 
 @dataclass

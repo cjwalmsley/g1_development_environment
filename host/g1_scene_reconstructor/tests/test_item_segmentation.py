@@ -899,3 +899,437 @@ def test_reconstruct_item_cli_voxel_size_flag_and_fine_sponge_reconstruction(
                     *bad_args,
                 ]
             )
+
+
+def _make_sponge_points_and_colors(
+    size_xyz: tuple[float, float, float] = (0.085, 0.055, 0.040),
+    offset_xy: tuple[float, float] = (0.0, 0.0),
+    z_min: float = 0.002,
+    step: float = 0.002,
+    rgb: tuple[float, float, float] = (0.95, 0.85, 0.15),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample a dense rectangular item point cloud on z >= z_min."""
+    ix = np.arange(-0.5 * size_xyz[0], 0.5 * size_xyz[0] + 1e-9, step)
+    iy = np.arange(-0.5 * size_xyz[1], 0.5 * size_xyz[1] + 1e-9, step)
+    iz = np.arange(z_min, size_xyz[2] + 1e-9, step)
+    gx, gy, gz = np.meshgrid(ix, iy, iz)
+    pts = np.column_stack(
+        [
+            gx.ravel() + float(offset_xy[0]),
+            gy.ravel() + float(offset_xy[1]),
+            gz.ravel(),
+        ]
+    )
+    cols = np.tile(np.array(rgb, dtype=np.float64), (len(pts), 1))
+    return pts, cols
+
+
+def test_segment_item_above_tilted_and_warped_belt_recovers_small_item():
+    """Local belt-plane fitting handles ~5 deg tilt and gentle warp without bleed."""
+    from g1_scene_reconstructor import LocalBeltPlaneConfig, segment_item_above_belt
+    from g1_scene_reconstructor.types import ItemReconstructionConfig
+    from tests.fixtures import SyntheticBeltSpec
+
+    belt_rot = Rotation.from_euler("z", 78.0, degrees=True).as_matrix()
+    belt = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.20,
+        width=0.45,
+        top_z=0.82,
+        rotation=belt_rot,
+    ).to_conveyor_belt_box()
+
+    # ~5 deg residual belt slope in belt_top frame (across X and Y).
+    tilt_rot = Rotation.from_euler("xy", [3.0, -4.0], degrees=True).as_matrix()
+    expected_tilt_deg = math.degrees(
+        math.acos(np.clip(float(tilt_rot[2, 2]), -1.0, 1.0))
+    )
+    assert expected_tilt_deg == pytest.approx(5.0, abs=0.1)
+
+    bx, by = np.meshgrid(np.linspace(-0.55, 0.55, 56), np.linspace(-0.20, 0.20, 24))
+    belt_flat = np.column_stack([bx.ravel(), by.ravel(), np.zeros(bx.size)])
+    belt_tilted = belt_flat @ tilt_rot.T
+    belt_rgb = np.array([0.12, 0.14, 0.18], dtype=np.float64)
+    belt_cols = np.tile(belt_rgb, (len(belt_tilted), 1))
+
+    # Tilted belt only -> zero belt bleed-through, must fail with "No item".
+    tilted_belt_world = belt.belt_top_to_world(belt_tilted)
+    with pytest.raises(ValueError, match="No item"):
+        segment_item_above_belt(tilted_belt_world, belt_cols, belt)
+
+    # Small ~4 cm item placed on the lower/near side of the 5 deg tilted belt.
+    sponge_size = (0.085, 0.055, 0.040)
+    sponge_offset = (-0.28, -0.06)
+    sponge_rgb = (0.95, 0.85, 0.15)
+    sponge_local, sponge_cols = _make_sponge_points_and_colors(
+        size_xyz=sponge_size, offset_xy=sponge_offset, rgb=sponge_rgb
+    )
+    sponge_tilted = sponge_local @ tilt_rot.T
+
+    all_world = belt.belt_top_to_world(np.vstack([belt_tilted, sponge_tilted]))
+    all_cols = np.vstack([belt_cols, sponge_cols])
+
+    for margin in (0.015, 0.008):
+        cfg = ItemReconstructionConfig(
+            belt_z_margin_m=margin,
+            local_belt_plane=LocalBeltPlaneConfig(),
+        )
+        seg = segment_item_above_belt(all_world, all_cols, belt, config=cfg)
+        assert seg.local_belt_plane_used is True
+        assert seg.local_belt_plane_tilt_deg == pytest.approx(
+            expected_tilt_deg, abs=0.35
+        )
+        assert seg.local_belt_plane_inlier_count >= 50
+        assert seg.visual_is_watertight is True
+
+        vis_tm = trimesh.Trimesh(
+            vertices=np.asarray(seg.visual_mesh.vertices, dtype=np.float64),
+            faces=np.asarray(seg.visual_mesh.triangles, dtype=np.int64),
+            process=True,
+        )
+        assert vis_tm.is_watertight
+        assert len(vis_tm.split()) == 1
+        assert np.allclose(seg.color_rgba[:3], sponge_rgb, atol=0.10)
+        assert np.allclose(seg.size_xyz, sponge_size, atol=0.008)
+
+        expected_center_local = (
+            np.array(
+                [sponge_offset[0], sponge_offset[1], 0.5 * sponge_size[2]],
+                dtype=np.float64,
+            )
+            @ tilt_rot.T
+        )
+        expected_world_xy = belt.belt_top_to_world(expected_center_local)[:2]
+        pos = np.asarray(seg.resting_pose.position, dtype=np.float64)
+        assert np.linalg.norm(pos[:2] - expected_world_xy) < 0.012
+        bottom_z = float(pos[2]) - 0.5 * float(seg.size_xyz[2])
+        assert abs(bottom_z - belt.top_z_world) < 0.001
+
+        rot_item = Rotation.from_quat(seg.resting_pose.orientation_xyzw).as_matrix()
+        rot_err = Rotation.from_matrix(
+            rot_item.T @ belt.T_world_belt[:3, :3]
+        ).magnitude()
+        assert rot_err < 1e-4
+
+    # Gently warped/bowed belt where far ends curve up by +20 mm while local patch
+    # under the item has ~4 deg slope.
+    warped_z = 0.020 * (bx.ravel() / 0.55) ** 2 + 0.070 * (bx.ravel() + 0.25)
+    warped_z -= float(np.median(warped_z))
+    belt_warped = np.column_stack([bx.ravel(), by.ravel(), warped_z])
+    local_dx = -0.25
+    local_dz = (
+        0.020 * (local_dx / 0.55) ** 2
+        + 0.070 * (local_dx + 0.25)
+        - float(
+            np.median(0.020 * (bx.ravel() / 0.55) ** 2 + 0.070 * (bx.ravel() + 0.25))
+        )
+    )
+    local_slope = 2.0 * 0.020 * local_dx / (0.55**2) + 0.070
+    local_rot = Rotation.from_euler("y", -math.atan(local_slope)).as_matrix()
+    sponge_w_local, sponge_w_cols = _make_sponge_points_and_colors(
+        size_xyz=sponge_size, offset_xy=(0.0, 0.0), rgb=sponge_rgb
+    )
+    sponge_warped = sponge_w_local @ local_rot.T + np.array([local_dx, 0.0, local_dz])
+
+    warped_world = belt.belt_top_to_world(np.vstack([belt_warped, sponge_warped]))
+    warped_cols = np.vstack([belt_cols, sponge_w_cols])
+    seg_warped = segment_item_above_belt(
+        warped_world,
+        warped_cols,
+        belt,
+        config=ItemReconstructionConfig(belt_z_margin_m=0.008),
+    )
+    assert seg_warped.local_belt_plane_used is True
+    assert seg_warped.visual_is_watertight is True
+    assert np.allclose(seg_warped.color_rgba[:3], sponge_rgb, atol=0.10)
+    assert np.allclose(seg_warped.size_xyz, sponge_size, atol=0.010)
+
+
+def test_segment_item_above_belt_local_plane_disable_fallbacks_and_validation():
+    """Local belt-plane handles disable, fallback, and validation."""
+    from g1_scene_reconstructor import LocalBeltPlaneConfig, segment_item_above_belt
+    from g1_scene_reconstructor.types import ItemReconstructionConfig
+    from tests.fixtures import SyntheticBeltSpec
+
+    belt_rot = Rotation.from_euler("z", 78.0, degrees=True).as_matrix()
+    belt = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.20,
+        width=0.45,
+        top_z=0.82,
+        rotation=belt_rot,
+    ).to_conveyor_belt_box()
+
+    # 1. Disabling local belt plane reproduces flat global belt_top Z cropping
+    #    (the high side of a 5 deg tilted belt bleeds through above belt_z_margin_m).
+    tilt_5 = Rotation.from_euler("y", -5.0, degrees=True).as_matrix()
+    bx, by = np.meshgrid(np.linspace(-0.55, 0.55, 100), np.linspace(-0.20, 0.20, 40))
+    belt_tilted = (
+        np.column_stack([bx.ravel(), by.ravel(), np.zeros(bx.size)]) @ tilt_5.T
+    )
+    belt_cols = np.tile(np.array([0.12, 0.14, 0.18]), (len(belt_tilted), 1))
+
+    disabled_cfg = ItemReconstructionConfig(
+        local_belt_plane=LocalBeltPlaneConfig(enabled=False)
+    )
+    seg_disabled_bleed = segment_item_above_belt(
+        belt.belt_top_to_world(belt_tilted), belt_cols, belt, config=disabled_cfg
+    )
+    assert seg_disabled_bleed.local_belt_plane_used is False
+    assert seg_disabled_bleed.local_belt_plane_tilt_deg == 0.0
+    assert seg_disabled_bleed.local_belt_plane_inlier_count == 0
+    assert np.allclose(seg_disabled_bleed.color_rgba[:3], [0.12, 0.14, 0.18], atol=0.05)
+
+    # Confirm the same dense tilted belt is rejected when local plane is enabled.
+    with pytest.raises(ValueError, match="No item"):
+        segment_item_above_belt(belt.belt_top_to_world(belt_tilted), belt_cols, belt)
+
+    # 2. Absent local belt points:
+    #    (a) ~4 cm item with zero belt points
+    sponge_size = (0.085, 0.055, 0.040)
+    sponge_rgb = (0.95, 0.85, 0.15)
+    sponge_pts, sponge_cols = _make_sponge_points_and_colors(
+        size_xyz=sponge_size, offset_xy=(0.02, -0.01), rgb=sponge_rgb
+    )
+    seg_no_belt_small = segment_item_above_belt(
+        belt.belt_top_to_world(sponge_pts), sponge_cols, belt
+    )
+    assert seg_no_belt_small.local_belt_plane_used is False
+    assert np.allclose(seg_no_belt_small.size_xyz, sponge_size, atol=0.008)
+
+    #    (b) Larger box (0.20 x 0.16 x 0.08 m) with zero belt points
+    #        (must not snap to top face)
+    large_size = (0.20, 0.16, 0.08)
+    large_rgb = (0.85, 0.35, 0.15)
+    large_pts, large_cols = _make_sponge_points_and_colors(
+        size_xyz=large_size, offset_xy=(0.0, 0.0), step=0.005, rgb=large_rgb
+    )
+    seg_no_belt_large = segment_item_above_belt(
+        belt.belt_top_to_world(large_pts), large_cols, belt
+    )
+    assert seg_no_belt_large.local_belt_plane_used is False
+    assert np.allclose(seg_no_belt_large.size_xyz, large_size, atol=0.012)
+
+    #    (c) Sparse (< min_inliers=50) belt points around the item
+    sparse_belt = belt_tilted[:20]
+    sparse_cols = belt_cols[:20]
+    seg_sparse = segment_item_above_belt(
+        belt.belt_top_to_world(np.vstack([sparse_belt, sponge_pts])),
+        np.vstack([sparse_cols, sponge_cols]),
+        belt,
+    )
+    assert seg_sparse.local_belt_plane_used is False
+    assert np.allclose(seg_sparse.size_xyz, sponge_size, atol=0.008)
+
+    #    (d) Belt points only far outside local_radius_m (item at x=-0.25)
+    far_belt_mask = bx.ravel() > 0.25
+    far_belt = np.column_stack(
+        [
+            bx.ravel()[far_belt_mask],
+            by.ravel()[far_belt_mask],
+            np.zeros(np.sum(far_belt_mask)),
+        ]
+    )
+    far_cols = np.tile(np.array([0.12, 0.14, 0.18]), (len(far_belt), 1))
+    sponge_far_pts, sponge_far_cols = _make_sponge_points_and_colors(
+        size_xyz=sponge_size, offset_xy=(-0.25, 0.0), rgb=sponge_rgb
+    )
+    seg_far = segment_item_above_belt(
+        belt.belt_top_to_world(np.vstack([far_belt, sponge_far_pts])),
+        np.vstack([far_cols, sponge_far_cols]),
+        belt,
+    )
+    assert seg_far.local_belt_plane_used is False
+    assert np.allclose(seg_far.size_xyz, sponge_size, atol=0.008)
+
+    # 3. Overly tilted belt (20 deg > max_tilt_deg=10 deg) above global belt_top
+    tilt_20 = Rotation.from_euler("y", -20.0, degrees=True).as_matrix()
+    # Keep tilted belt on low side (x < -0.10) or below z_margin, and item above z=0.
+    low_x_mask = bx.ravel() < -0.10
+    steep_belt = (
+        np.column_stack(
+            [
+                bx.ravel()[low_x_mask],
+                by.ravel()[low_x_mask],
+                np.zeros(np.sum(low_x_mask)),
+            ]
+        )
+        @ tilt_20.T
+    )
+    steep_cols = np.tile(np.array([0.12, 0.14, 0.18]), (len(steep_belt), 1))
+    seg_overtilted = segment_item_above_belt(
+        belt.belt_top_to_world(np.vstack([steep_belt, sponge_pts])),
+        np.vstack([steep_cols, sponge_cols]),
+        belt,
+        config=ItemReconstructionConfig(
+            local_belt_plane=LocalBeltPlaneConfig(max_tilt_deg=10.0)
+        ),
+    )
+    assert seg_overtilted.local_belt_plane_used is False
+    assert np.allclose(seg_overtilted.size_xyz, sponge_size, atol=0.008)
+
+    # 4. Invalid LocalBeltPlaneConfig values raise ValueError.
+    item_only_world = belt.belt_top_to_world(sponge_pts)
+    for bad_lp in (
+        LocalBeltPlaneConfig(z_band_m=0.0),
+        LocalBeltPlaneConfig(z_band_m=-0.05),
+        LocalBeltPlaneConfig(local_radius_m=0.0),
+        LocalBeltPlaneConfig(item_exclude_margin_m=-0.01),
+        LocalBeltPlaneConfig(ransac_distance_threshold_m=0.0),
+        LocalBeltPlaneConfig(ransac_iterations=0),
+        LocalBeltPlaneConfig(min_inliers=2),
+        LocalBeltPlaneConfig(min_xy_span_m=-0.01),
+        LocalBeltPlaneConfig(max_tilt_deg=-1.0),
+        LocalBeltPlaneConfig(max_tilt_deg=89.0),
+        LocalBeltPlaneConfig(max_tilt_deg=float("nan")),
+    ):
+        with pytest.raises(ValueError, match="local_belt_plane"):
+            segment_item_above_belt(
+                item_only_world,
+                sponge_cols,
+                belt,
+                config=ItemReconstructionConfig(local_belt_plane=bad_lp),
+            )
+
+
+def test_reconstruct_item_cli_local_belt_plane_and_mujoco_resting_stability(
+    tmp_path: Path,
+):
+    """CLI flags and tilted-belt E2E export yield flat resting pose in MuJoCo."""
+    from g1_scene_reconstructor.cli import export_scene_main, reconstruct_item_main
+    from g1_scene_reconstructor.io import load_scene_meta
+    from g1_scene_reconstructor.mujoco_runner import MujocoSceneRunner
+
+    scene_dir = _build_static_scene(tmp_path, name="tilted_e2e")
+    sponge_size = (0.085, 0.055, 0.040)
+    # Place ~4 cm sponge on the low side (-X) of a ~5 deg tilted belt.
+    tilted_cap, item_gt = create_synthetic_item_raw_capture(
+        tmp_path / "raw_tilted_sponge",
+        item_name="sponge_tilted",
+        item_size_xyz=sponge_size,
+        item_offset_belt_xy=(-0.22, -0.02),
+        item_rgb=(240, 210, 45),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        belt_tilt_pitch_deg=5.0,
+        belt_tilt_roll_deg=0.0,
+    )
+
+    # Invalid --local-plane-max-tilt fails loudly.
+    with pytest.raises(ValueError, match="max_tilt_deg"):
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(tilted_cap),
+                "--scene",
+                str(scene_dir),
+                "--local-plane-max-tilt",
+                "-1",
+            ]
+        )
+
+    # Default (local belt plane enabled) reconstructs the tilted-belt sponge cleanly.
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(tilted_cap),
+                "--scene",
+                str(scene_dir),
+            ]
+        )
+        == 0
+    )
+
+    # --no-local-belt-plane and --local-plane-max-tilt are wired and runnable.
+    # On this 5 deg tilted belt, --no-local-belt-plane falls back to flat belt_top Z
+    # cropping, while --local-plane-max-tilt 12.0 accepts the ~5 deg plane.
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(tilted_cap),
+                "--scene",
+                str(scene_dir),
+                "--item-name",
+                "sponge_no_local",
+                "--no-local-belt-plane",
+            ]
+        )
+        == 0
+    )
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(tilted_cap),
+                "--scene",
+                str(scene_dir),
+                "--item-name",
+                "sponge_max_tilt",
+                "--local-plane-max-tilt",
+                "12.0",
+            ]
+        )
+        == 0
+    )
+
+    meta = load_scene_meta(scene_dir / "scene_meta.yaml")
+    entry = meta.items["sponge_tilted"]
+    assert np.allclose(entry.size_xyz, sponge_size, atol=0.010)
+    expected_rgb = np.array(item_gt.item_rgb, dtype=np.float64) / 255.0
+    assert np.allclose(entry.color_rgba[:3], expected_rgb, atol=0.15)
+
+    # Canonical flat resting pose: bottom_z == belt.top_z_world and zero tilt artifact.
+    pos = np.asarray(entry.resting_pose.position, dtype=np.float64)
+    bottom_z = float(pos[2]) - 0.5 * float(entry.size_xyz[2])
+    assert abs(bottom_z - meta.conveyor_belt.top_z_world) < 0.002
+    rot_item = Rotation.from_quat(entry.resting_pose.orientation_xyzw).as_matrix()
+    rot_err = Rotation.from_matrix(
+        rot_item.T @ meta.conveyor_belt.T_world_belt[:3, :3]
+    ).magnitude()
+    assert rot_err < 1e-4
+
+    # Export to MuJoCo and verify flat resting, upright pose, and belt transport.
+    assert (
+        export_scene_main(
+            [
+                "--scene",
+                str(scene_dir),
+                "--target",
+                "mujoco",
+                "--items",
+                "sponge_tilted",
+            ]
+        )
+        == 0
+    )
+    with MujocoSceneRunner(scene_dir) as runner:
+        model = runner.model
+        data = runner.data
+        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "item_sponge_tilted")
+        assert bid >= 0
+        pos_initial = data.xpos[bid].copy()
+
+        runner.step_duration(0.25)
+        pos_settled = data.xpos[bid].copy()
+        t_start = float(data.time)
+        assert abs(float(pos_settled[2]) - float(pos_initial[2])) < 0.005
+
+        settled_rot = data.xmat[bid].reshape(3, 3)
+        tilt_rad = math.acos(np.clip(float(settled_rot[2, 2]), -1.0, 1.0))
+        assert math.degrees(tilt_rad) < 2.0
+
+        runner.step_duration(1.00)
+        pos_end = data.xpos[bid].copy()
+        t_end = float(data.time)
+        assert abs(float(pos_end[2]) - float(pos_initial[2])) < 0.005
+
+        xy_dist = float(np.linalg.norm(pos_end[:2] - pos_settled[:2]))
+        measured_speed = xy_dist / (t_end - t_start)
+        assert abs(measured_speed - abs(meta.conveyor_belt.belt_speed_mps)) < 0.02

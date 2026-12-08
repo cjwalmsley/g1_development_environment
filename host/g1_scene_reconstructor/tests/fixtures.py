@@ -294,6 +294,8 @@ def _build_synthetic_raw_capture(
     belt_length: float = 1.20,
     belt_width: float = 0.45,
     belt_yaw_deg: float = 78.0,
+    belt_tilt_pitch_deg: float = 0.0,
+    belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
     rgbd_perturbation_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
@@ -379,7 +381,14 @@ def _build_synthetic_raw_capture(
 
     # 2. Rotated conveyor belt top surface in world.
     belt_yaw_rad = math.radians(belt_yaw_deg)
-    r_belt = Rotation.from_euler("z", belt_yaw_rad).as_matrix()
+    if belt_tilt_pitch_deg != 0.0 or belt_tilt_roll_deg != 0.0:
+        r_belt = Rotation.from_euler(
+            "ZYX",
+            [belt_yaw_deg, belt_tilt_pitch_deg, belt_tilt_roll_deg],
+            degrees=True,
+        ).as_matrix()
+    else:
+        r_belt = Rotation.from_euler("z", belt_yaw_rad).as_matrix()
     bx = np.linspace(-belt_length / 2.0, belt_length / 2.0, 60)
     by = np.linspace(-belt_width / 2.0, belt_width / 2.0, 30)
     bxx, byy = np.meshgrid(bx, by)
@@ -745,6 +754,8 @@ def create_synthetic_raw_capture(
     belt_length: float = 1.20,
     belt_width: float = 0.45,
     belt_yaw_deg: float = 78.0,
+    belt_tilt_pitch_deg: float = 0.0,
+    belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
     rgbd_perturbation_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
@@ -796,6 +807,8 @@ def create_synthetic_item_raw_capture(
     belt_length: float = 1.20,
     belt_width: float = 0.45,
     belt_yaw_deg: float = 78.0,
+    belt_tilt_pitch_deg: float = 0.0,
+    belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
     include_self_returns: bool = True,
     include_obstacles: bool = True,
@@ -821,6 +834,8 @@ def create_synthetic_item_raw_capture(
         belt_length=belt_length,
         belt_width=belt_width,
         belt_yaw_deg=belt_yaw_deg,
+        belt_tilt_pitch_deg=belt_tilt_pitch_deg,
+        belt_tilt_roll_deg=belt_tilt_roll_deg,
         belt_rgb=belt_rgb,
         include_self_returns=include_self_returns,
         include_obstacles=include_obstacles,
@@ -828,7 +843,14 @@ def create_synthetic_item_raw_capture(
         urdf_path=urdf_path,
         seed=seed,
     )
-    r_belt = Rotation.from_euler("z", math.radians(belt_yaw_deg)).as_matrix()
+    if belt_tilt_pitch_deg != 0.0 or belt_tilt_roll_deg != 0.0:
+        r_belt = Rotation.from_euler(
+            "ZYX",
+            [belt_yaw_deg, belt_tilt_pitch_deg, belt_tilt_roll_deg],
+            degrees=True,
+        ).as_matrix()
+    else:
+        r_belt = Rotation.from_euler("z", math.radians(belt_yaw_deg)).as_matrix()
     resolved_center = (
         item_center_world
         if item_center_world is not None
