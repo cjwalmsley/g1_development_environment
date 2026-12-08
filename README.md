@@ -29,7 +29,8 @@ g1_development_environment/           # Git Repository Root
 ├── docker/
 │   └── pc2-realsense/          # Standalone linux/arm64 RealSense D435i container for G1 PC2
 ├── docs/
-│   └── agents/                 # Agent issue-tracker, triage-label, and domain-doc conventions
+│   ├── agents/                 # Agent issue-tracker, triage-label, and domain-doc conventions
+│   └── scene_reconstruction_future_enhancements.md  # Deferred scene/item reconstruction improvements
 ├── src/                        # Custom ROS 2 Packages (colcon workspace source space)
 │   ├── g1_cognitive_nodes/     # High-level Python cognitive, telemetry & launch package
 │   │   ├── config/             # RViz configs (g1_default.rviz, lab_setup_over_shoulder.rviz)
