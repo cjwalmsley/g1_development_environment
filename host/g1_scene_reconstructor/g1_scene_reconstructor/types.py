@@ -806,9 +806,9 @@ class ItemReconstructionConfig:
 
     self_filter: SelfFilterConfig = field(default_factory=SelfFilterConfig)
     fusion: FusionConfig = field(
-        default_factory=lambda: FusionConfig(voxel_size_m=0.005)
+        default_factory=lambda: FusionConfig(voxel_size_m=0.003)
     )
-    belt_z_margin_m: float = 0.008
+    belt_z_margin_m: float = 0.015
     belt_xy_margin_m: float = 0.0
     max_height_above_belt_m: float = 0.50
     max_resting_gap_m: float = 0.06
@@ -817,7 +817,7 @@ class ItemReconstructionConfig:
     dbscan_eps_m: float = 0.035
     dbscan_min_points: int = 15
     min_cluster_points: int = 40
-    voxel_size_m: float = 0.008
+    voxel_size_m: float = 0.005
     extrude_bottom_to_belt: bool = True
     fill_interior_holes: bool = True
     max_fill_grid_cells: int = 4_000_000

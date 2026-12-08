@@ -1,11 +1,13 @@
 """Above-belt pickable item segmentation, watertight meshing, and CoACD."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import math
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import open3d as o3d
+from scipy import ndimage
 from scipy.spatial.transform import Rotation
 import trimesh
 
@@ -97,6 +99,21 @@ def _resolve_voxel_grid_pinches(
         if not changed:
             break
     return padded[1:-1, 1:-1, 1:-1]
+
+
+def _validate_item_config(cfg: ItemReconstructionConfig) -> None:
+    """Validate belt cropping margin and meshing voxel size parameters."""
+    belt_margin = float(cfg.belt_z_margin_m)
+    if not math.isfinite(belt_margin) or belt_margin < 0.0:
+        raise ValueError(
+            "belt_z_margin_m must be finite and non-negative, "
+            f"got {cfg.belt_z_margin_m}"
+        )
+    voxel_size = float(cfg.voxel_size_m)
+    if not math.isfinite(voxel_size) or voxel_size <= 0.0:
+        raise ValueError(
+            f"voxel_size_m must be positive and finite, got {cfg.voxel_size_m}"
+        )
 
 
 def _crop_points_above_belt(
@@ -238,9 +255,16 @@ def _build_watertight_item_mesh(
 
     grid, mins = build_filled_voxel_grid(
         base_ijk,
-        fill_interior_holes=cfg.fill_interior_holes,
+        fill_interior_holes=False,
         max_fill_grid_cells=cfg.max_fill_grid_cells,
     )
+    if cfg.fill_interior_holes and grid.size <= int(cfg.max_fill_grid_cells):
+        padded = np.pad(grid, pad_width=1, mode="constant", constant_values=False)
+        grid = ndimage.binary_closing(padded, structure=np.ones((3, 3, 3), dtype=bool))[
+            1:-1, 1:-1, 1:-1
+        ]
+        if min(grid.shape) >= 3:
+            grid = ndimage.binary_fill_holes(grid)
     grid = _resolve_voxel_grid_pinches(grid)
     occupied_ijk = np.argwhere(grid) + mins
 
@@ -292,6 +316,7 @@ def segment_item_above_belt(
 ) -> SegmentedItem:
     """Segment a colored item above the belt into watertight visual mesh and hulls."""
     cfg = config or ItemReconstructionConfig()
+    _validate_item_config(cfg)
     cropped_pts, cropped_cols = _crop_points_above_belt(
         points_world, colors, conveyor_belt, cfg
     )
@@ -357,6 +382,7 @@ def reconstruct_item(
 ) -> ItemReconstructionResult:
     """Segment an item above the fitted belt, mesh + CoACD it, and update scene_meta."""
     cfg = config or ItemReconstructionConfig()
+    _validate_item_config(cfg)
     resolved_mass = float(cfg.default_mass_kg if mass_kg is None else mass_kg)
     if not np.isfinite(resolved_mass) or resolved_mass <= 0.0:
         raise ValueError(f"mass_kg must be positive and finite, got {resolved_mass}")
@@ -371,11 +397,20 @@ def reconstruct_item(
     link_transforms = compute_g1_link_transforms(
         capture.positions_by_name, urdf_path=cfg.self_filter.urdf_path
     )
+    effective_fusion = cfg.fusion
+    if float(cfg.fusion.voxel_size_m) > 0.0:
+        effective_fusion = replace(
+            cfg.fusion,
+            voxel_size_m=min(
+                float(cfg.fusion.voxel_size_m),
+                0.6 * float(cfg.voxel_size_m),
+            ),
+        )
     fused = fuse_sensors(
         capture,
         link_transforms,
         self_filter_config=cfg.self_filter,
-        fusion_config=cfg.fusion,
+        fusion_config=effective_fusion,
     )
     pts_world = transform_points(
         fused.fused_points_pelvis, scene_meta.T_world_pelvis, dtype=np.float64

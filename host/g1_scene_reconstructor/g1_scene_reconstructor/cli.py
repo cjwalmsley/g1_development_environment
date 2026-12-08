@@ -263,6 +263,15 @@ def _build_reconstruct_item_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--voxel-size",
+        type=float,
+        default=default_cfg.voxel_size_m,
+        help=(
+            "Voxel size in meters for watertight item surface meshing "
+            f"(default: {default_cfg.voxel_size_m})"
+        ),
+    )
+    parser.add_argument(
         "--urdf",
         default=None,
         help="Optional path to G1 URDF file for FK self-filtering",
@@ -288,6 +297,7 @@ def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
             enable_icp=not args.no_icp,
         ),
         belt_z_margin_m=float(args.belt_z_margin),
+        voxel_size_m=float(args.voxel_size),
         default_mass_kg=float(args.mass),
     )
     result = reconstruct_item(

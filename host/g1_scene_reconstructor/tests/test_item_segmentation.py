@@ -670,3 +670,232 @@ def test_segment_item_above_belt_in_memory_and_coacd_config():
     rot_item = Rotation.from_quat(segmented.resting_pose.orientation_xyzw).as_matrix()
     rot_err = Rotation.from_matrix(rot_item.T @ belt.T_world_belt[:3, :3]).magnitude()
     assert rot_err < 1e-4
+
+
+def test_segment_item_above_belt_rejects_belt_bleedthrough_by_default():
+    """Default belt_z_margin_m rejects noisy belt bleed-through up to 15 mm."""
+    from g1_scene_reconstructor import segment_item_above_belt
+    from tests.fixtures import SyntheticBeltSpec
+
+    belt_rot = Rotation.from_euler("z", 78.0, degrees=True).as_matrix()
+    belt = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.20,
+        width=0.45,
+        top_z=0.82,
+        rotation=belt_rot,
+    ).to_conveyor_belt_box()
+
+    # Dense belt cloud with noisy bleed-through up to z=0.012m (between 8mm and 15mm).
+    bx, by = np.meshgrid(np.linspace(-0.5, 0.5, 50), np.linspace(-0.2, 0.2, 24))
+    belt_base = np.column_stack([bx.ravel(), by.ravel(), np.zeros(bx.size)])
+    belt_bleed = np.column_stack([bx.ravel(), by.ravel(), np.full(bx.size, 0.012)])
+    belt_pts_local = np.vstack([belt_base, belt_bleed])
+    belt_rgb = np.array([0.15, 0.15, 0.20], dtype=np.float64)
+    belt_cols = np.tile(belt_rgb, (len(belt_pts_local), 1))
+
+    belt_only_world = belt.belt_top_to_world(belt_pts_local)
+    with pytest.raises(ValueError, match="No item"):
+        segment_item_above_belt(belt_only_world, belt_cols, belt)
+
+    # Densely sample (~2mm spacing) a yellow sponge on top of the noisy belt.
+    sponge_size = (0.095, 0.065, 0.040)
+    ix = np.arange(-0.5 * sponge_size[0], 0.5 * sponge_size[0] + 1e-9, 0.002)
+    iy = np.arange(-0.5 * sponge_size[1], 0.5 * sponge_size[1] + 1e-9, 0.002)
+    iz = np.arange(0.002, sponge_size[2] + 1e-9, 0.002)
+    gx, gy, gz = np.meshgrid(ix, iy, iz)
+    sponge_pts_local = np.column_stack(
+        [gx.ravel() + 0.03, gy.ravel() - 0.01, gz.ravel()]
+    )
+    sponge_rgb = np.array([0.95, 0.85, 0.15], dtype=np.float64)
+    sponge_cols = np.tile(sponge_rgb, (len(sponge_pts_local), 1))
+
+    all_world = belt.belt_top_to_world(np.vstack([belt_pts_local, sponge_pts_local]))
+    all_cols = np.vstack([belt_cols, sponge_cols])
+
+    segmented = segment_item_above_belt(all_world, all_cols, belt)
+    assert segmented.visual_is_watertight is True
+    assert np.allclose(segmented.size_xyz, sponge_size, atol=0.012)
+    assert np.allclose(segmented.color_rgba[:3], sponge_rgb, atol=0.10)
+
+
+def test_segment_item_above_belt_fine_default_voxels_and_config_validation():
+    """Default 5 mm voxels preserve ~4 cm sponge detail and reject invalid configs."""
+    from g1_scene_reconstructor import segment_item_above_belt
+    from g1_scene_reconstructor.types import ItemReconstructionConfig
+    from tests.fixtures import SyntheticBeltSpec
+
+    belt_rot = Rotation.from_euler("z", 78.0, degrees=True).as_matrix()
+    belt = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.20,
+        width=0.45,
+        top_z=0.82,
+        rotation=belt_rot,
+    ).to_conveyor_belt_box()
+
+    bx, by = np.meshgrid(np.linspace(-0.5, 0.5, 30), np.linspace(-0.2, 0.2, 16))
+    belt_pts_local = np.column_stack([bx.ravel(), by.ravel(), np.zeros(bx.size)])
+    belt_cols = np.tile(np.array([0.1, 0.1, 0.15]), (len(belt_pts_local), 1))
+
+    sponge_size = np.array([0.085, 0.055, 0.042], dtype=np.float64)
+    ix = np.arange(-0.5 * sponge_size[0], 0.5 * sponge_size[0] + 1e-9, 0.002)
+    iy = np.arange(-0.5 * sponge_size[1], 0.5 * sponge_size[1] + 1e-9, 0.002)
+    iz = np.arange(0.002, sponge_size[2] + 1e-9, 0.002)
+    gx, gy, gz = np.meshgrid(ix, iy, iz)
+    sponge_pts_local = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    sponge_cols = np.tile(np.array([0.95, 0.85, 0.15]), (len(sponge_pts_local), 1))
+
+    all_world = belt.belt_top_to_world(np.vstack([belt_pts_local, sponge_pts_local]))
+    all_cols = np.vstack([belt_cols, sponge_cols])
+
+    default_seg = segment_item_above_belt(all_world, all_cols, belt)
+    coarse_seg = segment_item_above_belt(
+        all_world,
+        all_cols,
+        belt,
+        config=ItemReconstructionConfig(voxel_size_m=0.008),
+    )
+
+    vis_tm = trimesh.Trimesh(
+        vertices=np.asarray(default_seg.visual_mesh.vertices, dtype=np.float64),
+        faces=np.asarray(default_seg.visual_mesh.triangles, dtype=np.int64),
+        process=True,
+    )
+    assert vis_tm.is_watertight
+    assert len(vis_tm.split()) == 1
+    assert np.allclose(default_seg.size_xyz, sponge_size, atol=0.006)
+    assert len(default_seg.visual_mesh.triangles) > len(
+        coarse_seg.visual_mesh.triangles
+    )
+    default_max_err = float(
+        np.max(np.abs(np.asarray(default_seg.size_xyz) - sponge_size))
+    )
+    coarse_max_err = float(
+        np.max(np.abs(np.asarray(coarse_seg.size_xyz) - sponge_size))
+    )
+    assert default_max_err < coarse_max_err
+
+    for bad_voxel in (0.0, -0.005, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="voxel_size_m"):
+            segment_item_above_belt(
+                all_world,
+                all_cols,
+                belt,
+                config=ItemReconstructionConfig(voxel_size_m=bad_voxel),
+            )
+
+    for bad_margin in (-0.001, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="belt_z_margin_m"):
+            segment_item_above_belt(
+                all_world,
+                all_cols,
+                belt,
+                config=ItemReconstructionConfig(belt_z_margin_m=bad_margin),
+            )
+
+
+def test_reconstruct_item_cli_voxel_size_flag_and_fine_sponge_reconstruction(
+    tmp_path: Path,
+):
+    """--voxel-size tunes item mesh resolution cleanly without fusion aliasing gaps."""
+    from g1_scene_reconstructor.cli import reconstruct_item_main
+    from g1_scene_reconstructor.io import load_scene_meta
+
+    scene_dir = _build_static_scene(tmp_path, name="sponge")
+    sponge_size = (0.085, 0.055, 0.042)
+    sponge_cap, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_sponge",
+        item_name="sponge",
+        item_size_xyz=sponge_size,
+        item_offset_belt_xy=(0.02, -0.01),
+        item_rgb=(240, 210, 45),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(sponge_cap),
+                "--scene",
+                str(scene_dir),
+                "--item-name",
+                "sponge_coarse",
+                "--voxel-size",
+                "0.008",
+            ]
+        )
+        == 0
+    )
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(sponge_cap),
+                "--scene",
+                str(scene_dir),
+                "--item-name",
+                "sponge_default",
+            ]
+        )
+        == 0
+    )
+    assert (
+        reconstruct_item_main(
+            [
+                "--capture",
+                str(sponge_cap),
+                "--scene",
+                str(scene_dir),
+                "--item-name",
+                "sponge_fine",
+                "--voxel-size",
+                "0.004",
+            ]
+        )
+        == 0
+    )
+
+    meta = load_scene_meta(scene_dir / "scene_meta.yaml")
+    meshes = {}
+    for name in ("sponge_coarse", "sponge_default", "sponge_fine"):
+        entry = meta.items[name]
+        tm = trimesh.load(str(scene_dir / entry.visual_mesh), force="mesh")
+        assert isinstance(tm, trimesh.Trimesh)
+        assert tm.is_watertight
+        assert float(tm.volume) > 0.0
+        assert len(entry.collision_meshes_stl) >= 1
+        for stl_rel in entry.collision_meshes_stl:
+            hull = trimesh.load(str(scene_dir / stl_rel), force="mesh")
+            assert isinstance(hull, trimesh.Trimesh)
+            assert hull.is_watertight
+            assert hull.is_convex
+        meshes[name] = tm
+
+    assert len(meshes["sponge_default"].split()) == 1
+    assert len(meshes["sponge_fine"].split()) == 1
+    assert (
+        len(meshes["sponge_fine"].faces)
+        > len(meshes["sponge_default"].faces)
+        > len(meshes["sponge_coarse"].faces)
+    )
+    assert np.allclose(meta.items["sponge_default"].size_xyz, sponge_size, atol=0.012)
+    assert np.allclose(meta.items["sponge_fine"].size_xyz, sponge_size, atol=0.012)
+
+    for bad_args in (
+        ["--voxel-size", "0"],
+        ["--voxel-size", "-0.004"],
+        ["--belt-z-margin", "-0.01"],
+    ):
+        with pytest.raises(ValueError):
+            reconstruct_item_main(
+                [
+                    "--capture",
+                    str(sponge_cap),
+                    "--scene",
+                    str(scene_dir),
+                    *bad_args,
+                ]
+            )
