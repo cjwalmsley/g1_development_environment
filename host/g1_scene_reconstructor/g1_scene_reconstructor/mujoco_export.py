@@ -1,13 +1,20 @@
 """MuJoCo conveyor workstation scene composition and export."""
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence
 import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
+import trimesh
 
-from g1_scene_reconstructor.io import load_scene_meta, resolve_obstacle_asset_paths
+from g1_scene_reconstructor.io import (
+    load_scene_meta,
+    resolve_item_asset_paths,
+    resolve_obstacle_asset_paths,
+    select_scene_items,
+)
 from g1_scene_reconstructor.mujoco_robot import (
     D435_CAMERA_NAME,
     DEFAULT_CAMERA_HEIGHT,
@@ -27,6 +34,7 @@ from g1_scene_reconstructor.mujoco_robot import (
     find_default_g1_mjcf,
 )
 from g1_scene_reconstructor.types import (
+    ItemCatalogEntry,
     MujocoExportConfig,
     MujocoExportResult,
     SceneMeta,
@@ -58,6 +66,36 @@ __all__ = [
 ]
 
 
+@dataclass(frozen=True)
+class _ResolvedItemAssets:
+    entry: ItemCatalogEntry
+    visual_mesh_path: Optional[Path]
+    collision_mesh_paths: Sequence[Path]
+    hull_masses_kg: Sequence[float]
+
+
+def _compute_hull_masses(
+    col_paths: Sequence[Path], total_mass_kg: float
+) -> List[float]:
+    """Distribute item mass across convex collision hulls proportional to volume."""
+    if not col_paths:
+        return []
+    volumes: List[float] = []
+    for path in col_paths:
+        mesh = trimesh.load(str(path), force="mesh")
+        vol = abs(float(mesh.volume)) if isinstance(mesh, trimesh.Trimesh) else 0.0
+        volumes.append(vol if np.isfinite(vol) and vol > 0.0 else 0.0)
+    total_vol = sum(volumes)
+    if total_vol > 1e-12:
+        raw = [float(total_mass_kg) * (v / total_vol) for v in volumes]
+        min_floor = float(total_mass_kg) * 1e-4
+        clamped = [max(m, min_floor) for m in raw]
+        scale = float(total_mass_kg) / sum(clamped)
+        return [m * scale for m in clamped]
+    uniform = float(total_mass_kg) / float(len(col_paths))
+    return [uniform] * len(col_paths)
+
+
 def _build_scene_xml(
     *,
     elements: _DerivedUpperBodyElements,
@@ -65,6 +103,7 @@ def _build_scene_xml(
     mujoco_dir: Path,
     vis_mesh_path: Optional[Path],
     col_mesh_paths: Sequence[Path],
+    resolved_items: Sequence[_ResolvedItemAssets],
     belt_axis_world: np.ndarray,
     cfg: MujocoExportConfig,
 ) -> ET.Element:
@@ -194,6 +233,25 @@ def _build_scene_xml(
                 "file": _relative_posix_path(col_path, mujoco_dir),
             },
         )
+    for item in resolved_items:
+        if item.visual_mesh_path is not None:
+            ET.SubElement(
+                asset_el,
+                "mesh",
+                {
+                    "name": f"item_{item.entry.name}_visual",
+                    "file": _relative_posix_path(item.visual_mesh_path, mujoco_dir),
+                },
+            )
+        for idx, col_path in enumerate(item.collision_mesh_paths):
+            ET.SubElement(
+                asset_el,
+                "mesh",
+                {
+                    "name": f"item_{item.entry.name}_col_{idx:03d}",
+                    "file": _relative_posix_path(col_path, mujoco_dir),
+                },
+            )
 
     worldbody_el = ET.SubElement(root, "worldbody")
     ET.SubElement(
@@ -301,6 +359,54 @@ def _build_scene_xml(
             },
         )
 
+    item_qpos_suffix: List[float] = []
+    for item in resolved_items:
+        entry = item.entry
+        qx, qy, qz, qw = entry.resting_pose.orientation_xyzw
+        quat_wxyz = (qw, qx, qy, qz)
+        item_body = ET.SubElement(
+            worldbody_el,
+            "body",
+            {
+                "name": f"item_{entry.name}",
+                "pos": _format_floats(entry.resting_pose.position, precision=7),
+                "quat": _format_floats(quat_wxyz, precision=8),
+            },
+        )
+        ET.SubElement(item_body, "freejoint", {"name": f"item_{entry.name}_free"})
+        if item.visual_mesh_path is not None:
+            ET.SubElement(
+                item_body,
+                "geom",
+                {
+                    "name": f"item_{entry.name}_visual",
+                    "type": "mesh",
+                    "mesh": f"item_{entry.name}_visual",
+                    "contype": "0",
+                    "conaffinity": "0",
+                    "group": "1",
+                    "mass": "0",
+                    "rgba": _format_floats(entry.color_rgba, precision=4),
+                },
+            )
+        fric_str = _format_floats(entry.friction, precision=6)
+        for idx, hull_mass in enumerate(item.hull_masses_kg):
+            ET.SubElement(
+                item_body,
+                "geom",
+                {
+                    "name": f"item_{entry.name}_col_{idx:03d}",
+                    "type": "mesh",
+                    "mesh": f"item_{entry.name}_col_{idx:03d}",
+                    "group": "3",
+                    "mass": f"{float(hull_mass):g}",
+                    "friction": fric_str,
+                    "rgba": "0.85 0.45 0.2 0.4",
+                },
+            )
+        item_qpos_suffix.extend([float(v) for v in entry.resting_pose.position])
+        item_qpos_suffix.extend([float(v) for v in quat_wxyz])
+
     scene_excludes = list(elements.contact_excludes)
     world_belt_exclude = ("world", CONVEYOR_BELT_BODY_NAME)
     if world_belt_exclude not in scene_excludes:
@@ -319,7 +425,7 @@ def _build_scene_xml(
         elements,
         contact_excludes=scene_excludes,
         extra_actuators=(belt_actuator,),
-        home_qpos_suffix=(0.0,),
+        home_qpos_suffix=(0.0, *item_qpos_suffix),
         home_ctrl_suffix=(float(belt.belt_speed_mps),),
     )
     return root
@@ -331,6 +437,7 @@ def export_mujoco_scene(
     output_dir: Optional[Path | str] = None,
     g1_mjcf_path: Optional[Path | str] = None,
     urdf_path: Optional[Path | str] = None,
+    items: Optional[Sequence[str]] = None,
     config: Optional[MujocoExportConfig] = None,
 ) -> MujocoExportResult:
     """Export derived upper-body G1 MJCF and composed MuJoCo conveyor scene XML."""
@@ -372,12 +479,29 @@ def export_mujoco_scene(
     vis_mesh_path, col_mesh_paths = resolve_obstacle_asset_paths(
         resolved_scene_dir, scene_meta
     )
+    selected_entries = select_scene_items(scene_meta, items)
+    resolved_items: List[_ResolvedItemAssets] = []
+    for entry in selected_entries:
+        item_vis, item_cols = resolve_item_asset_paths(
+            resolved_scene_dir, entry, require_visual=True
+        )
+        hull_masses = _compute_hull_masses(item_cols, entry.mass_kg)
+        resolved_items.append(
+            _ResolvedItemAssets(
+                entry=entry,
+                visual_mesh_path=item_vis,
+                collision_mesh_paths=item_cols,
+                hull_masses_kg=hull_masses,
+            )
+        )
+
     scene_root = _build_scene_xml(
         elements=elements,
         scene_meta=scene_meta,
         mujoco_dir=mujoco_dir,
         vis_mesh_path=vis_mesh_path,
         col_mesh_paths=col_mesh_paths,
+        resolved_items=resolved_items,
         belt_axis_world=belt_axis_world,
         cfg=cfg,
     )
@@ -399,4 +523,5 @@ def export_mujoco_scene(
         camera_name=D435_CAMERA_NAME,
         camera_resolution=(elements.camera.width, elements.camera.height),
         camera_fovy_deg=elements.camera.fovy_deg,
+        spawned_item_names=[item.entry.name for item in resolved_items],
     )

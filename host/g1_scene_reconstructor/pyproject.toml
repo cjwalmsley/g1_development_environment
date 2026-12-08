@@ -29,6 +29,7 @@ dev = [
 
 [project.scripts]
 reconstruct-scene = "g1_scene_reconstructor.cli:reconstruct_scene_main"
+reconstruct-item = "g1_scene_reconstructor.cli:reconstruct_item_main"
 preview-scene = "g1_scene_reconstructor.cli:preview_scene_main"
 export-scene = "g1_scene_reconstructor.cli:export_scene_main"
 run_mujoco_scene = "g1_scene_reconstructor.cli:run_mujoco_scene_main"

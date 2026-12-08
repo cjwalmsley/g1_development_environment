@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 from typing import Optional, Sequence
 
+from g1_scene_reconstructor.item_segmentation import reconstruct_item
 from g1_scene_reconstructor.moveit_export import export_moveit_scene
 from g1_scene_reconstructor.mujoco_export import D435_CAMERA_NAME, export_mujoco_scene
 from g1_scene_reconstructor.mujoco_runner import run_mujoco_scene
@@ -12,6 +13,7 @@ from g1_scene_reconstructor.preview import preview_scene
 from g1_scene_reconstructor.types import (
     ConveyorFitConfig,
     FusionConfig,
+    ItemReconstructionConfig,
     ObstacleMeshConfig,
     ReconstructionConfig,
     RoiBounds,
@@ -222,6 +224,101 @@ def reconstruct_scene_main(argv: Optional[Sequence[str]] = None) -> int:
     return 0
 
 
+def _build_reconstruct_item_parser() -> argparse.ArgumentParser:
+    default_cfg = ItemReconstructionConfig()
+    parser = argparse.ArgumentParser(
+        description=(
+            "Segment an item placed above the fitted conveyor belt from an item "
+            "raw_capture bundle and add it to scene_meta.yaml."
+        )
+    )
+    parser.add_argument(
+        "--capture",
+        required=True,
+        help="Path to extracted item raw_capture directory",
+    )
+    parser.add_argument(
+        "--scene",
+        required=True,
+        help="Path to reconstructed scene directory or scene_meta.yaml",
+    )
+    parser.add_argument(
+        "--item-name",
+        default=None,
+        help="Optional item name override (defaults to raw_capture metadata item_name)",
+    )
+    parser.add_argument(
+        "--mass",
+        type=float,
+        default=default_cfg.default_mass_kg,
+        help=f"Default item mass in kg (default: {default_cfg.default_mass_kg})",
+    )
+    parser.add_argument(
+        "--belt-z-margin",
+        type=float,
+        default=default_cfg.belt_z_margin_m,
+        help=(
+            "Minimum height above fitted belt top surface in meters "
+            f"(default: {default_cfg.belt_z_margin_m})"
+        ),
+    )
+    parser.add_argument(
+        "--voxel-size",
+        type=float,
+        default=default_cfg.voxel_size_m,
+        help=(
+            "Voxel size in meters for watertight item surface meshing "
+            f"(default: {default_cfg.voxel_size_m})"
+        ),
+    )
+    parser.add_argument(
+        "--urdf",
+        default=None,
+        help="Optional path to G1 URDF file for FK self-filtering",
+    )
+    parser.add_argument(
+        "--no-icp",
+        action="store_true",
+        help="Disable bounded point-to-plane ICP (D435i -> Mid-360)",
+    )
+    return parser
+
+
+def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the pickable item segmentation CLI."""
+    args = _build_reconstruct_item_parser().parse_args(argv)
+    default_cfg = ItemReconstructionConfig()
+    cfg = ItemReconstructionConfig(
+        self_filter=SelfFilterConfig(
+            urdf_path=Path(args.urdf) if args.urdf else None,
+        ),
+        fusion=FusionConfig(
+            voxel_size_m=default_cfg.fusion.voxel_size_m,
+            enable_icp=not args.no_icp,
+        ),
+        belt_z_margin_m=float(args.belt_z_margin),
+        voxel_size_m=float(args.voxel_size),
+        default_mass_kg=float(args.mass),
+    )
+    result = reconstruct_item(
+        args.capture,
+        args.scene,
+        item_name=args.item_name,
+        mass_kg=float(args.mass),
+        config=cfg,
+    )
+    print(
+        f"Reconstructed item '{result.item_name}' -> {result.scene_meta_path}\n"
+        f"  resting_position_world: "
+        f"{[round(v, 4) for v in result.entry.resting_pose.position]}\n"
+        f"  size_xyz: {[round(v, 4) for v in result.entry.size_xyz]}\n"
+        f"  visual_triangles: {result.visual_triangle_count} "
+        f"(watertight={result.visual_is_watertight})\n"
+        f"  collision_hulls: {result.collision_hull_count}"
+    )
+    return 0
+
+
 def preview_scene_main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the Open3D scene alignment preview CLI."""
     parser = _build_preview_parser()
@@ -277,6 +374,18 @@ def _build_export_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to G1 URDF XML for d435_link camera extrinsics",
     )
+    item_group = parser.add_mutually_exclusive_group()
+    item_group.add_argument(
+        "--items",
+        nargs="+",
+        default=None,
+        help="Optional subset of cataloged item names to spawn/export",
+    )
+    item_group.add_argument(
+        "--no-items",
+        action="store_true",
+        help="Disable spawning/exporting cataloged items",
+    )
     return parser
 
 
@@ -296,12 +405,14 @@ def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
     scene_dir = _resolve_scene_dir_arg(parser, args, "a reconstructed scene directory")
 
     target = str(args.target)
+    selected_items: Optional[Sequence[str]] = () if args.no_items else args.items
     if target in ("all", "mujoco"):
         result = export_mujoco_scene(
             scene_dir,
             output_dir=_resolve_target_output_dir(args.output, target, "mujoco"),
             g1_mjcf_path=args.g1_mjcf,
             urdf_path=args.urdf,
+            items=selected_items,
         )
         print(
             f"Exported MuJoCo scene -> {result.scene_xml_path}\n"
@@ -310,6 +421,7 @@ def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
             f"fixed_leg_joints: {len(result.fixed_leg_joint_names)}\n"
             f"  collision_hulls: {result.collision_hull_count}, "
             f"visual_obstacles: {result.has_visual_obstacles}\n"
+            f"  spawned_items: {result.spawned_item_names}\n"
             f"  camera: {result.camera_name} {result.camera_resolution[0]}x"
             f"{result.camera_resolution[1]} (fovy={result.camera_fovy_deg:.2f} deg)"
         )
@@ -318,12 +430,15 @@ def export_scene_main(argv: Optional[Sequence[str]] = None) -> int:
         moveit_result = export_moveit_scene(
             scene_dir,
             output_dir=_resolve_target_output_dir(args.output, target, "moveit"),
+            items=selected_items,
         )
         print(
             f"Exported MoveIt scene -> {moveit_result.scene_yaml_path}\n"
             f"  primitives: {len(moveit_result.primitive_ids)} "
             f"({', '.join(moveit_result.primitive_ids)})\n"
-            f"  collision_stls: {len(moveit_result.mesh_stl_paths)}"
+            f"  collision_stls: {len(moveit_result.mesh_stl_paths)}\n"
+            f"  items: {moveit_result.item_ids} "
+            f"(item_stls={len(moveit_result.item_stl_paths)})"
         )
     return 0
 

@@ -10,9 +10,11 @@ import yaml
 
 from g1_scene_reconstructor.types import (
     CameraIntrinsics,
+    ItemCatalogEntry,
     RawCapture,
     RgbdFrame,
     SceneMeta,
+    validate_item_name,
 )
 
 SUPPORTED_RAW_CAPTURE_SCHEMA = 1
@@ -171,7 +173,7 @@ def cleanup_obstacle_mesh_outputs(output_dir: Path | str) -> None:
                 stale.unlink()
 
 
-def save_obstacle_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) -> Path:
+def save_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) -> Path:
     """Write colored visual OBJ without triggering Open3D triangle-normal warnings."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,8 +192,43 @@ def save_obstacle_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) 
     return out_path
 
 
-def save_obstacle_collision_hulls(
-    hulls: Sequence[trimesh.Trimesh], collision_dir: Path | str
+def save_obstacle_visual_obj(mesh: o3d.geometry.TriangleMesh, path: Path | str) -> Path:
+    """Backward-compatible alias for save_visual_obj."""
+    return save_visual_obj(mesh, path)
+
+
+def resolve_scene_meta_path(scene_dir_or_meta: Path | str) -> Tuple[Path, Path]:
+    """Resolve <scene_dir> or <scene_dir>/scene_meta.yaml to (scene_dir, meta)."""
+    candidate = Path(scene_dir_or_meta)
+    if candidate.is_file():
+        return candidate.parent, candidate
+    meta_path = candidate / "scene_meta.yaml"
+    if meta_path.is_file():
+        return candidate, meta_path
+    raise FileNotFoundError(
+        f"Could not find scene_meta.yaml at {candidate} or {meta_path}"
+    )
+
+
+def cleanup_item_mesh_outputs(scene_dir: Path | str, item_name: str) -> None:
+    """Remove stale visual and collision meshes for one cataloged item."""
+    validated = validate_item_name(item_name)
+    meshes_dir = Path(scene_dir) / "items" / validated / "meshes"
+    visual_path = meshes_dir / "visual.obj"
+    collision_dir = meshes_dir / "collision"
+    if visual_path.is_file():
+        visual_path.unlink()
+    if collision_dir.is_dir():
+        for stale in collision_dir.glob("*"):
+            if stale.is_file():
+                stale.unlink()
+
+
+def save_collision_hulls(
+    hulls: Sequence[trimesh.Trimesh],
+    collision_dir: Path | str,
+    *,
+    stem_prefix: str = "hull",
 ) -> Tuple[List[Path], List[Path]]:
     """Export convex collision hulls in both OBJ and STL formats."""
     col_dir = Path(collision_dir)
@@ -202,7 +239,7 @@ def save_obstacle_collision_hulls(
 
     col_dir.mkdir(parents=True, exist_ok=True)
     for idx, hull in enumerate(hulls):
-        stem = f"static_obstacle_hull_{idx:03d}"
+        stem = f"{stem_prefix}_{idx:03d}"
         obj_path = col_dir / f"{stem}.obj"
         stl_path = col_dir / f"{stem}.stl"
         hull.export(str(obj_path))
@@ -210,6 +247,74 @@ def save_obstacle_collision_hulls(
         obj_paths.append(obj_path)
         stl_paths.append(stl_path)
     return obj_paths, stl_paths
+
+
+def save_obstacle_collision_hulls(
+    hulls: Sequence[trimesh.Trimesh], collision_dir: Path | str
+) -> Tuple[List[Path], List[Path]]:
+    """Export static obstacle convex collision hulls in OBJ and STL formats."""
+    return save_collision_hulls(
+        hulls, collision_dir, stem_prefix="static_obstacle_hull"
+    )
+
+
+def select_scene_items(
+    scene_meta: SceneMeta,
+    item_names: Optional[Sequence[str]] = None,
+) -> List[ItemCatalogEntry]:
+    """Select enabled items (or an explicit list of cataloged items)."""
+    if item_names is None:
+        return [entry for _, entry in sorted(scene_meta.items.items()) if entry.enabled]
+
+    selected: List[ItemCatalogEntry] = []
+    seen: set[str] = set()
+    available = sorted(scene_meta.items.keys())
+    for raw_name in item_names:
+        name = str(raw_name).strip()
+        if name not in scene_meta.items:
+            raise KeyError(
+                f"Unknown item '{name}' in scene_meta.yaml (available: {available})"
+            )
+        if name not in seen:
+            seen.add(name)
+            selected.append(scene_meta.items[name])
+    return selected
+
+
+def resolve_item_asset_paths(
+    scene_dir: Path,
+    entry: ItemCatalogEntry,
+    *,
+    require_visual: bool = True,
+) -> Tuple[Optional[Path], List[Path]]:
+    """Resolve visual and collision mesh paths for one cataloged item."""
+    vis_path: Optional[Path] = None
+    vis_candidate = scene_dir / entry.visual_mesh
+    if vis_candidate.is_file():
+        vis_path = vis_candidate
+    elif require_visual:
+        raise FileNotFoundError(
+            f"Missing visual mesh '{entry.visual_mesh}' for item '{entry.name}' "
+            f"at {vis_candidate}"
+        )
+
+    rel_list = (
+        entry.collision_meshes_stl
+        if entry.collision_meshes_stl
+        else entry.collision_meshes_obj
+    )
+    if not rel_list:
+        raise ValueError(f"Item '{entry.name}' has no collision meshes configured")
+
+    col_paths: List[Path] = []
+    for rel in rel_list:
+        candidate = scene_dir / rel
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"Missing collision mesh '{rel}' for item '{entry.name}' at {candidate}"
+            )
+        col_paths.append(candidate)
+    return vis_path, col_paths
 
 
 def resolve_obstacle_asset_paths(

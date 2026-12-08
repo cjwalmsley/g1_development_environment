@@ -8,7 +8,10 @@ from scipy.spatial.transform import Rotation
 import trimesh
 import yaml
 
-from tests.fixtures import create_synthetic_raw_capture
+from tests.fixtures import (
+    create_synthetic_item_raw_capture,
+    create_synthetic_raw_capture,
+)
 
 
 def _build_reconstructed_scene(
@@ -411,3 +414,163 @@ def test_moveit_export_includes_standing_joints_and_reflects_overrides(tmp_path:
     assert updated_bundle["standing_joints"]["left_elbow_joint"] == 1.23
     assert updated_bundle["standing_joints"]["right_elbow_joint"] == 1.29
     assert updated_bundle["standing_joints"]["left_knee_joint"] == 0.41
+
+
+def test_moveit_export_includes_items_selection_cleanup_and_obj_fallback(
+    tmp_path: Path,
+):
+    """export-scene exports cataloged items to moveit/scene.yaml and cleans STLs."""
+    from g1_scene_reconstructor.cli import export_scene_main, reconstruct_item_main
+    from g1_scene_reconstructor.io import load_scene_meta
+    from g1_scene_reconstructor.moveit_export import export_moveit_scene
+
+    scene_dir = _build_reconstructed_scene(
+        tmp_path, name="moveit_items", include_obstacles=True
+    )
+    cap_a, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_mv_a",
+        item_name="bread_roll",
+        item_size_xyz=(0.14, 0.09, 0.07),
+        item_offset_belt_xy=(-0.04, 0.0),
+        item_rgb=(230, 95, 35),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+    cap_b, _ = create_synthetic_item_raw_capture(
+        tmp_path / "raw_mv_b",
+        item_name="tray_b",
+        item_size_xyz=(0.18, 0.12, 0.05),
+        item_offset_belt_xy=(0.08, 0.02),
+        item_rgb=(70, 170, 90),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+    )
+    assert (
+        reconstruct_item_main(["--capture", str(cap_a), "--scene", str(scene_dir)]) == 0
+    )
+    assert (
+        reconstruct_item_main(["--capture", str(cap_b), "--scene", str(scene_dir)]) == 0
+    )
+
+    assert export_scene_main(["--scene", str(scene_dir), "--target", "moveit"]) == 0
+    moveit_dir = scene_dir / "moveit"
+    bundle = _load_moveit_yaml(moveit_dir / "scene.yaml")
+    meta = load_scene_meta(scene_dir / "scene_meta.yaml")
+
+    items = bundle["items"]
+    assert isinstance(items, list)
+    item_by_id = {str(entry["id"]): entry for entry in items}
+    assert set(item_by_id.keys()) == {"bread_roll", "tray_b"}
+
+    for item_name, item_entry in item_by_id.items():
+        cat = meta.items[item_name]
+        mesh_rels = item_entry["meshes"]
+        assert isinstance(mesh_rels, list) and len(mesh_rels) == len(
+            cat.collision_meshes_stl
+        )
+        for rel in mesh_rels:
+            assert rel.startswith(f"meshes/items/{item_name}/") and rel.endswith(".stl")
+            stl_path = moveit_dir / rel
+            assert stl_path.is_file()
+            loaded = trimesh.load(str(stl_path), force="mesh")
+            assert isinstance(loaded, trimesh.Trimesh) and len(loaded.faces) > 0
+        assert np.allclose(
+            item_entry["pose"]["position"], cat.resting_pose.position, atol=1e-6
+        )
+        assert np.allclose(
+            item_entry["pose"]["orientation_xyzw"],
+            cat.resting_pose.orientation_xyzw,
+            atol=1e-6,
+        )
+        assert item_entry["scale"] == [1.0, 1.0, 1.0]
+        assert np.allclose(item_entry["color_rgba"], cat.color_rgba, atol=1e-6)
+
+    # Subset selection via --items removes unselected item STLs.
+    assert (
+        export_scene_main(
+            [
+                "--scene",
+                str(scene_dir),
+                "--target",
+                "moveit",
+                "--items",
+                "bread_roll",
+            ]
+        )
+        == 0
+    )
+    subset_bundle = _load_moveit_yaml(moveit_dir / "scene.yaml")
+    assert [entry["id"] for entry in subset_bundle["items"]] == ["bread_roll"]
+    assert not (moveit_dir / "meshes" / "items" / "tray_b").exists()
+    assert list((moveit_dir / "meshes" / "items" / "bread_roll").glob("*.stl"))
+
+    # --no-items clears items and removes meshes/items directory.
+    assert (
+        export_scene_main(
+            ["--scene", str(scene_dir), "--target", "moveit", "--no-items"]
+        )
+        == 0
+    )
+    cleared_bundle = _load_moveit_yaml(moveit_dir / "scene.yaml")
+    assert cleared_bundle["items"] == []
+    assert not (moveit_dir / "meshes" / "items").exists()
+
+    # Setting enabled: false in scene_meta.yaml excludes item; OBJ-only fallback works.
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        raw_meta = yaml.safe_load(handle)
+    raw_meta["items"]["tray_b"]["enabled"] = False
+    raw_meta["items"]["bread_roll"]["collision_meshes_stl"] = []
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(raw_meta, handle, sort_keys=False)
+
+    res = export_moveit_scene(scene_dir)
+    assert res.item_ids == ["bread_roll"]
+    assert len(res.item_stl_paths) == len(meta.items["bread_roll"].collision_meshes_obj)
+    for stl_p in res.item_stl_paths:
+        assert stl_p.is_file() and stl_p.suffix == ".stl"
+        loaded = trimesh.load(str(stl_p), force="mesh")
+        assert isinstance(loaded, trimesh.Trimesh) and len(loaded.faces) > 0
+
+
+def test_moveit_export_rejects_invalid_item_names_from_scene_meta(tmp_path: Path):
+    """Manually edited reserved or path-traversal item names fail on MoveIt export."""
+    import pytest
+
+    from g1_scene_reconstructor.moveit_export import export_moveit_scene
+
+    scene_dir = _build_reconstructed_scene(
+        tmp_path, name="moveit_invalid_item", include_obstacles=True
+    )
+    meta_path = scene_dir / "scene_meta.yaml"
+    with open(meta_path, "r", encoding="utf-8") as handle:
+        orig_raw = yaml.safe_load(handle)
+
+    dummy_stl = scene_dir / "items" / "dummy" / "meshes" / "collision" / "hull_000.stl"
+    dummy_stl.parent.mkdir(parents=True, exist_ok=True)
+    trimesh.creation.box(extents=[0.1, 0.1, 0.1]).export(str(dummy_stl))
+
+    base_item = {
+        "visual_mesh": "items/dummy/meshes/visual.obj",
+        "collision_meshes_obj": [],
+        "collision_meshes_stl": ["items/dummy/meshes/collision/hull_000.stl"],
+        "resting_pose": {
+            "position": [0.65, 0.05, 0.85],
+            "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
+        },
+        "size_xyz": [0.1, 0.1, 0.1],
+    }
+
+    for bad_key, extra in (
+        ("static_obstacle_000", {}),
+        ("../escape", {}),
+        ("valid_key", {"name": "../escape"}),
+        ("valid_key", {"name": "static_obstacle_000"}),
+    ):
+        patched = dict(orig_raw)
+        patched["items"] = {bad_key: {**base_item, **extra}}
+        with open(meta_path, "w", encoding="utf-8") as handle:
+            yaml.safe_dump(patched, handle, sort_keys=False)
+
+        with pytest.raises(ValueError):
+            export_moveit_scene(scene_dir)

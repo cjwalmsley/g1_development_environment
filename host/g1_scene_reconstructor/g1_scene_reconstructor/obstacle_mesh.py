@@ -16,9 +16,10 @@ from g1_scene_reconstructor.io import (
     OBSTACLE_VISUAL_REL_PATH,
     cleanup_obstacle_mesh_outputs,
     save_obstacle_collision_hulls,
-    save_obstacle_visual_obj,
+    save_visual_obj,
 )
 from g1_scene_reconstructor.types import (
+    CoacdConfig,
     ConveyorBeltBox,
     ObstacleCloud,
     ObstacleMeshConfig,
@@ -52,11 +53,20 @@ _VOXEL_FACE_DEFS: Tuple[
 )
 
 
-def _normalize_colors(colors: Optional[np.ndarray], count: int) -> np.ndarray:
+def normalize_point_colors(colors: Optional[np.ndarray], count: int) -> np.ndarray:
     """Return clipped (count, 3) float64 RGB colors with neutral gray fallback."""
     if colors is not None and len(colors) == count:
         return np.clip(np.asarray(colors, dtype=np.float64), 0.0, 1.0)
     return np.full((count, 3), 0.65, dtype=np.float64)
+
+
+def o3d_mesh_to_trimesh(mesh: o3d.geometry.TriangleMesh) -> trimesh.Trimesh:
+    """Convert an Open3D TriangleMesh into a Trimesh for geometry checks."""
+    return trimesh.Trimesh(
+        vertices=np.asarray(mesh.vertices, dtype=np.float64),
+        faces=np.asarray(mesh.triangles, dtype=np.int64),
+        process=True,
+    )
 
 
 def _cleanup_triangle_mesh(mesh: o3d.geometry.TriangleMesh) -> None:
@@ -81,7 +91,7 @@ def subtract_fitted_primitives(
     if len(pts) == 0:
         return ObstacleCloud.empty()
 
-    cols = _normalize_colors(colors, len(pts))
+    cols = normalize_point_colors(colors, len(pts))
 
     floor_mask = pts[:, 2] <= float(floor_z) + float(cfg.floor_margin_m)
     belt_mask = conveyor_belt.contains_points(
@@ -112,50 +122,14 @@ def subtract_fitted_primitives(
     )
 
 
-def _build_cluster_voxel_surface_mesh(
-    points: np.ndarray,
-    colors: np.ndarray,
-    cfg: ObstacleMeshConfig,
+def build_voxel_surface_mesh_from_occupied(
+    occupied_ijk: np.ndarray,
+    color_map: Dict[Tuple[int, int, int], np.ndarray],
+    fallback_color: np.ndarray,
+    voxel_size: float,
 ) -> o3d.geometry.TriangleMesh:
-    """Build a watertight colored voxel surface mesh for one DBSCAN cluster."""
-    voxel_size = float(cfg.voxel_size_m)
-    ijk = np.floor(np.asarray(points, dtype=np.float64) / voxel_size).astype(np.int64)
-    unique_ijk, inv = np.unique(ijk, axis=0, return_inverse=True)
-
-    voxel_colors = np.zeros((len(unique_ijk), 3), dtype=np.float64)
-    np.add.at(voxel_colors, inv, np.asarray(colors, dtype=np.float64))
-    counts = np.bincount(inv)
-    voxel_colors /= counts[:, None]
-
-    color_map: Dict[Tuple[int, int, int], np.ndarray] = {
-        (int(row[0]), int(row[1]), int(row[2])): voxel_colors[idx]
-        for idx, row in enumerate(unique_ijk)
-    }
-
-    mins = unique_ijk.min(axis=0)
-    maxs = unique_ijk.max(axis=0)
-    shape = (
-        int(maxs[0] - mins[0] + 1),
-        int(maxs[1] - mins[1] + 1),
-        int(maxs[2] - mins[2] + 1),
-    )
-    grid_cells = shape[0] * shape[1] * shape[2]
-
-    if (
-        cfg.fill_interior_holes
-        and grid_cells <= int(cfg.max_fill_grid_cells)
-        and min(shape) >= 3
-    ):
-        grid = np.zeros(shape, dtype=bool)
-        rel = unique_ijk - mins
-        grid[rel[:, 0], rel[:, 1], rel[:, 2]] = True
-        filled = ndimage.binary_fill_holes(grid)
-        occupied_ijk = np.argwhere(filled) + mins
-    else:
-        occupied_ijk = unique_ijk
-
+    """Build a colored outer-boundary triangle mesh from occupied integer voxels."""
     occupied_set = {(int(row[0]), int(row[1]), int(row[2])) for row in occupied_ijk}
-    fallback_color = np.mean(voxel_colors, axis=0)
 
     verts_dict: Dict[Tuple[int, int, int], int] = {}
     verts_list: List[Tuple[int, int, int]] = []
@@ -189,7 +163,7 @@ def _build_cluster_voxel_surface_mesh(
     if not faces:
         return mesh
 
-    v_arr = np.asarray(verts_list, dtype=np.float64) * voxel_size
+    v_arr = np.asarray(verts_list, dtype=np.float64) * float(voxel_size)
     c_arr = np.clip(
         np.asarray(vert_color_sum, dtype=np.float64)
         / np.asarray(vert_color_cnt, dtype=np.float64)[:, None],
@@ -203,7 +177,84 @@ def _build_cluster_voxel_surface_mesh(
     return mesh
 
 
-def _finalize_visual_mesh(
+def voxelize_colored_points(
+    points: np.ndarray,
+    colors: np.ndarray,
+    voxel_size: float,
+    *,
+    clamp_min_z_zero: bool = False,
+) -> Tuple[np.ndarray, Dict[Tuple[int, int, int], np.ndarray], np.ndarray]:
+    """Quantize points to integer voxels and compute per-voxel mean RGB colors."""
+    ijk = np.floor(np.asarray(points, dtype=np.float64) / float(voxel_size)).astype(
+        np.int64
+    )
+    if clamp_min_z_zero:
+        ijk[:, 2] = np.maximum(ijk[:, 2], 0)
+    unique_ijk, inv = np.unique(ijk, axis=0, return_inverse=True)
+
+    voxel_colors = np.zeros((len(unique_ijk), 3), dtype=np.float64)
+    np.add.at(voxel_colors, inv, np.asarray(colors, dtype=np.float64))
+    counts = np.bincount(inv)
+    voxel_colors /= counts[:, None]
+
+    color_map: Dict[Tuple[int, int, int], np.ndarray] = {
+        (int(row[0]), int(row[1]), int(row[2])): voxel_colors[idx]
+        for idx, row in enumerate(unique_ijk)
+    }
+    fallback_color = np.mean(voxel_colors, axis=0)
+    return unique_ijk, color_map, fallback_color
+
+
+def build_filled_voxel_grid(
+    occupied_ijk: np.ndarray,
+    *,
+    fill_interior_holes: bool = True,
+    max_fill_grid_cells: int = 4_000_000,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build a dense 3D boolean voxel grid and optionally fill interior voids."""
+    mins = occupied_ijk.min(axis=0)
+    maxs = occupied_ijk.max(axis=0)
+    shape = (
+        int(maxs[0] - mins[0] + 1),
+        int(maxs[1] - mins[1] + 1),
+        int(maxs[2] - mins[2] + 1),
+    )
+    grid = np.zeros(shape, dtype=bool)
+    rel = occupied_ijk - mins
+    grid[rel[:, 0], rel[:, 1], rel[:, 2]] = True
+
+    grid_cells = shape[0] * shape[1] * shape[2]
+    if (
+        fill_interior_holes
+        and grid_cells <= int(max_fill_grid_cells)
+        and min(shape) >= 3
+    ):
+        grid = ndimage.binary_fill_holes(grid)
+    return grid, mins
+
+
+def _build_cluster_voxel_surface_mesh(
+    points: np.ndarray,
+    colors: np.ndarray,
+    cfg: ObstacleMeshConfig,
+) -> o3d.geometry.TriangleMesh:
+    """Build a watertight colored voxel surface mesh for one DBSCAN cluster."""
+    voxel_size = float(cfg.voxel_size_m)
+    unique_ijk, color_map, fallback_color = voxelize_colored_points(
+        points, colors, voxel_size
+    )
+    grid, mins = build_filled_voxel_grid(
+        unique_ijk,
+        fill_interior_holes=cfg.fill_interior_holes,
+        max_fill_grid_cells=cfg.max_fill_grid_cells,
+    )
+    occupied_ijk = np.argwhere(grid) + mins
+    return build_voxel_surface_mesh_from_occupied(
+        occupied_ijk, color_map, fallback_color, voxel_size
+    )
+
+
+def finalize_visual_mesh(
     mesh: o3d.geometry.TriangleMesh,
     fallback_points: np.ndarray,
     fallback_colors: np.ndarray,
@@ -224,6 +275,36 @@ def _finalize_visual_mesh(
     return mesh
 
 
+def decimate_visual_mesh(
+    mesh: o3d.geometry.TriangleMesh,
+    fallback_points: np.ndarray,
+    fallback_colors: np.ndarray,
+    *,
+    target_triangles: int,
+    decimation_ratio: float,
+    min_triangles: int,
+    require_watertight: bool = False,
+) -> o3d.geometry.TriangleMesh:
+    """Optionally decimate a visual mesh, preserving vertex colors and topology."""
+    raw_tris = int(len(mesh.triangles))
+    decimated_target = min(
+        int(target_triangles),
+        max(int(min_triangles), int(round(raw_tris * float(decimation_ratio)))),
+    )
+    if 4 <= decimated_target < raw_tris:
+        decimated = mesh.simplify_quadric_decimation(
+            target_number_of_triangles=decimated_target
+        )
+        decimated = finalize_visual_mesh(decimated, fallback_points, fallback_colors)
+        if len(decimated.triangles) >= 4:
+            if not require_watertight:
+                return decimated
+            tm_dec = o3d_mesh_to_trimesh(decimated)
+            if tm_dec.is_watertight and abs(float(tm_dec.volume)) > 0.0:
+                return decimated
+    return finalize_visual_mesh(mesh, fallback_points, fallback_colors)
+
+
 def reconstruct_obstacle_surface_meshes(
     points_world: np.ndarray,
     colors: Optional[np.ndarray],
@@ -236,7 +317,7 @@ def reconstruct_obstacle_surface_meshes(
     if len(pts) < min_required:
         return ObstacleSurfaceMeshes.empty()
 
-    cols = _normalize_colors(colors, len(pts))
+    cols = normalize_point_colors(colors, len(pts))
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts)
@@ -309,34 +390,25 @@ def reconstruct_obstacle_surface_meshes(
         return ObstacleSurfaceMeshes.empty()
 
     if raw_tris > int(cfg.visual_min_triangles):
-        target_tris = min(
-            int(cfg.visual_target_triangles),
-            max(
-                int(cfg.visual_min_triangles),
-                int(round(raw_tris * float(cfg.visual_decimation_ratio))),
-            ),
+        visual_mesh = decimate_visual_mesh(
+            combined_visual,
+            pts,
+            cols,
+            target_triangles=cfg.visual_target_triangles,
+            decimation_ratio=cfg.visual_decimation_ratio,
+            min_triangles=cfg.visual_min_triangles,
         )
-        if target_tris < raw_tris:
-            decimated = combined_visual.simplify_quadric_decimation(
-                target_number_of_triangles=target_tris
-            )
-            decimated = _finalize_visual_mesh(decimated, pts, cols)
-            if len(decimated.triangles) > 0:
-                return ObstacleSurfaceMeshes(
-                    visual_mesh=decimated,
-                    cluster_meshes=cluster_meshes,
-                    raw_triangle_count=raw_tris,
-                )
+    else:
+        visual_mesh = finalize_visual_mesh(combined_visual, pts, cols)
 
-    combined_visual = _finalize_visual_mesh(combined_visual, pts, cols)
     return ObstacleSurfaceMeshes(
-        visual_mesh=combined_visual,
+        visual_mesh=visual_mesh,
         cluster_meshes=cluster_meshes,
         raw_triangle_count=raw_tris,
     )
 
 
-def _build_convex_hull_trimesh(vertices: np.ndarray) -> Optional[trimesh.Trimesh]:
+def build_convex_hull_trimesh(vertices: np.ndarray) -> Optional[trimesh.Trimesh]:
     """Build an outward-oriented convex Trimesh via SciPy ConvexHull, or None."""
     pts = np.asarray(vertices, dtype=np.float64)
     if len(pts) < 4:
@@ -372,14 +444,29 @@ def _build_convex_hull_trimesh(vertices: np.ndarray) -> Optional[trimesh.Trimesh
 def decompose_mesh_coacd(
     mesh: o3d.geometry.TriangleMesh,
     config: Optional[ObstacleMeshConfig] = None,
+    *,
+    coacd_config: Optional[CoacdConfig] = None,
 ) -> List[trimesh.Trimesh]:
     """Decompose a watertight surface mesh into convex collision hulls via CoACD."""
-    cfg = config or ObstacleMeshConfig()
     if len(mesh.vertices) < 4 or len(mesh.triangles) < 4:
         return []
 
+    if coacd_config is not None:
+        ccfg = coacd_config
+    else:
+        cfg = config or ObstacleMeshConfig()
+        ccfg = CoacdConfig(
+            input_max_triangles=cfg.coacd_input_max_triangles,
+            threshold=cfg.coacd_threshold,
+            max_convex_hull=cfg.coacd_max_convex_hull_per_cluster,
+            preprocess_resolution=cfg.coacd_preprocess_resolution,
+            max_ch_vertex=cfg.coacd_max_ch_vertex,
+            seed=cfg.coacd_seed,
+            min_hull_volume_m3=cfg.min_hull_volume_m3,
+        )
+
     work_mesh = mesh
-    max_tris = int(cfg.coacd_input_max_triangles)
+    max_tris = int(ccfg.input_max_triangles)
     if max_tris > 0 and len(mesh.triangles) > max_tris:
         work_mesh = mesh.simplify_quadric_decimation(
             target_number_of_triangles=max_tris
@@ -394,11 +481,11 @@ def decompose_mesh_coacd(
     coacd.set_log_level("error")
     parts = coacd.run_coacd(
         coacd.Mesh(verts, tris),
-        threshold=float(cfg.coacd_threshold),
-        max_convex_hull=int(cfg.coacd_max_convex_hull_per_cluster),
-        preprocess_resolution=int(cfg.coacd_preprocess_resolution),
-        max_ch_vertex=int(cfg.coacd_max_ch_vertex),
-        seed=int(cfg.coacd_seed),
+        threshold=float(ccfg.threshold),
+        max_convex_hull=int(ccfg.max_convex_hull),
+        preprocess_resolution=int(ccfg.preprocess_resolution),
+        max_ch_vertex=int(ccfg.max_ch_vertex),
+        seed=int(ccfg.seed),
     )
 
     hulls: List[trimesh.Trimesh] = []
@@ -409,7 +496,7 @@ def decompose_mesh_coacd(
             continue
         tm = trimesh.Trimesh(vertices=pv, faces=pf, process=True)
         if not tm.is_convex or not tm.is_watertight:
-            repaired = _build_convex_hull_trimesh(
+            repaired = build_convex_hull_trimesh(
                 np.asarray(tm.vertices, dtype=np.float64)
             )
             if repaired is None:
@@ -422,7 +509,7 @@ def decompose_mesh_coacd(
         if (
             tm.is_convex
             and tm.is_watertight
-            and float(tm.volume) > float(cfg.min_hull_volume_m3)
+            and float(tm.volume) > float(ccfg.min_hull_volume_m3)
         ):
             hulls.append(tm)
     return hulls
@@ -459,9 +546,7 @@ def reconstruct_static_obstacles(
     if surface_meshes.visual_mesh is None or not surface_meshes.cluster_meshes:
         return StaticObstacleMeshResult.empty(obstacle_cloud)
 
-    saved_visual_path = save_obstacle_visual_obj(
-        surface_meshes.visual_mesh, visual_path
-    )
+    saved_visual_path = save_visual_obj(surface_meshes.visual_mesh, visual_path)
 
     all_hulls: List[trimesh.Trimesh] = []
     for cluster_mesh in surface_meshes.cluster_meshes:

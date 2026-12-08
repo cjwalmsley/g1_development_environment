@@ -30,6 +30,33 @@ Or build and export a `.tar.gz` archive on any Docker host (including macOS or o
 ./docker/pc2-realsense/build_and_export.sh
 ```
 
+## Quick Start (Single Command)
+
+`start_realsense.sh` stops `video_hub_pc4`, removes any existing `g1_pc2_realsense` container, starts a fresh container, and attaches to `docker logs -f`. It auto-detects whether it is running on PC2 or on your Linux workstation:
+
+```bash
+# From your Linux workstation (runs on unitree@192.168.123.164 over ssh -t):
+./docker/pc2-realsense/start_realsense.sh
+
+# Or directly on PC2 (after deploying with build_and_export.sh --deploy):
+~/g1_pc2_realsense/start_realsense.sh
+```
+
+Useful options and overrides:
+
+```bash
+# Start in detached mode without following logs:
+./docker/pc2-realsense/start_realsense.sh --no-logs
+
+# Target a different SSH user/host:
+./docker/pc2-realsense/start_realsense.sh --remote unitree@192.168.123.164
+
+# Override resolution/FPS:
+REALSENSE_COLOR_PROFILE=640x480x15 REALSENSE_DEPTH_PROFILE=640x480x15 ./docker/pc2-realsense/start_realsense.sh
+```
+
+The sections below document the manual step-by-step commands for reference.
+
 ## 2. Stop `video_hub_pc4` on PC2 Before Starting
 
 Unitree's `video_hub_pc4` service (managed by `master_service`) keeps `/dev/video4` (the D435i RGB stream) open and auto-respawns if killed with `pkill`. Stop it cleanly with `mscli` before starting the container (leaving `ota_pipe` and `video_hub_pc4_chest` running):

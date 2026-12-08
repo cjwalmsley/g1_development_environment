@@ -117,6 +117,27 @@ class MoveItBoxPrimitive:
         )
 
 
+def _parse_pose_scale_color(data: Mapping[str, Any], label: str) -> Tuple[
+    MoveItPose,
+    Tuple[float, float, float],
+    Optional[Tuple[float, float, float, float]],
+]:
+    """Parse pose, scale, and optional color_rgba fields for a mesh entry."""
+    scale = _parse_finite_floats(
+        data.get("scale", (1.0, 1.0, 1.0)),
+        3,
+        f"{label} scale",
+    )
+    pose_raw = data.get("pose") or {}
+    if not isinstance(pose_raw, Mapping):
+        raise ValueError(f"{label} pose must be a mapping")
+    return (
+        MoveItPose.from_dict(pose_raw),
+        (scale[0], scale[1], scale[2]),
+        _parse_rgba(data.get("color_rgba")),
+    )
+
+
 @dataclass(frozen=True)
 class MoveItMeshAsset:
     """Collision mesh asset referenced by a MoveIt scene manifest."""
@@ -130,22 +151,55 @@ class MoveItMeshAsset:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "MoveItMeshAsset":
         """Construct and validate a mesh asset entry from YAML data."""
-        object_id = str(data["id"])
+        object_id = str(data.get("id", "")).strip()
+        if not object_id:
+            raise ValueError("Mesh id must be a non-empty string")
         file_rel = Path(str(data["file"]))
-        scale = _parse_finite_floats(
-            data.get("scale", (1.0, 1.0, 1.0)),
-            3,
-            f"Mesh '{object_id}' scale",
-        )
-        pose_raw = data.get("pose") or {}
-        if not isinstance(pose_raw, Mapping):
-            raise ValueError(f"Mesh '{object_id}' pose must be a mapping")
+        pose, scale, color_rgba = _parse_pose_scale_color(data, f"Mesh '{object_id}'")
         return cls(
             object_id=object_id,
             file_rel=file_rel,
-            pose=MoveItPose.from_dict(pose_raw),
-            scale=(scale[0], scale[1], scale[2]),
-            color_rgba=_parse_rgba(data.get("color_rgba")),
+            pose=pose,
+            scale=scale,
+            color_rgba=color_rgba,
+        )
+
+
+@dataclass(frozen=True)
+class MoveItItemAsset:
+    """Captured pickable item with one or more convex hull meshes."""
+
+    object_id: str
+    mesh_files: Tuple[Path, ...]
+    pose: MoveItPose = field(default_factory=MoveItPose)
+    scale: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+    color_rgba: Optional[Tuple[float, float, float, float]] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "MoveItItemAsset":
+        """Construct and validate a MoveIt item entry from YAML data."""
+        object_id = str(data.get("id", "")).strip()
+        if not object_id:
+            raise ValueError("Item id must be a non-empty string")
+        raw_meshes = data.get("meshes")
+        if not isinstance(raw_meshes, list) or not raw_meshes:
+            raise ValueError(
+                f"Item '{object_id}' meshes must be a non-empty list of paths"
+            )
+        mesh_files: List[Path] = []
+        for entry in raw_meshes:
+            if not isinstance(entry, str) or not entry.strip():
+                raise ValueError(
+                    f"Item '{object_id}' meshes entries must be non-empty strings"
+                )
+            mesh_files.append(Path(entry))
+        pose, scale, color_rgba = _parse_pose_scale_color(data, f"Item '{object_id}'")
+        return cls(
+            object_id=object_id,
+            mesh_files=tuple(mesh_files),
+            pose=pose,
+            scale=scale,
+            color_rgba=color_rgba,
         )
 
 
@@ -160,6 +214,7 @@ class MoveItSceneBundle:
     T_world_pelvis: np.ndarray
     primitives: Tuple[MoveItBoxPrimitive, ...] = ()
     meshes: Tuple[MoveItMeshAsset, ...] = ()
+    items: Tuple[MoveItItemAsset, ...] = ()
     standing_joints: Dict[str, float] = field(default_factory=dict)
 
     @classmethod
@@ -190,6 +245,11 @@ class MoveItSceneBundle:
             raise ValueError("meshes must be a list")
         meshes = tuple(MoveItMeshAsset.from_dict(m) for m in raw_meshes)
 
+        raw_items = data.get("items") or []
+        if not isinstance(raw_items, list):
+            raise ValueError("items must be a list")
+        items = tuple(MoveItItemAsset.from_dict(it) for it in raw_items)
+
         return cls(
             schema_version=schema_version,
             scene_name=str(data.get("scene_name", "captured_scene")),
@@ -198,6 +258,7 @@ class MoveItSceneBundle:
             T_world_pelvis=t_wp,
             primitives=primitives,
             meshes=meshes,
+            items=items,
             standing_joints=standing_joints,
         )
 
