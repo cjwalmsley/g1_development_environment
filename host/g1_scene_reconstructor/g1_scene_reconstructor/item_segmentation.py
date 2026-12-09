@@ -12,9 +12,9 @@ import trimesh
 
 from g1_scene_reconstructor.belt_plane import (
     BeltPlane,
+    compute_belt_leveling_transform,
     fit_local_plane_around_cluster,
     fit_robust_belt_plane,
-    level_points_to_canonical_belt_top,
     xy_bbox_mask,
 )
 from g1_scene_reconstructor.fusion import fuse_sensors
@@ -41,6 +41,10 @@ from g1_scene_reconstructor.obstacle_mesh import (
     o3d_mesh_to_trimesh,
     voxelize_colored_points,
 )
+from g1_scene_reconstructor.primitive_fit import fit_item_primitive
+from g1_scene_reconstructor.silhouette_completion import (
+    complete_item_silhouette_from_rgbd,
+)
 from g1_scene_reconstructor.types import (
     ConveyorBeltBox,
     ItemCatalogEntry,
@@ -48,6 +52,9 @@ from g1_scene_reconstructor.types import (
     ItemReconstructionConfig,
     ItemReconstructionResult,
     LocalBeltPlaneSummary,
+    PrimitiveFitSummary,
+    RawCapture,
+    SilhouetteCompletionSummary,
     _validate_non_negative_finite,
     _validate_positive_finite,
 )
@@ -69,6 +76,10 @@ class SegmentedItem:
     local_belt_plane: LocalBeltPlaneSummary = field(
         default_factory=LocalBeltPlaneSummary
     )
+    silhouette_completion: SilhouetteCompletionSummary = field(
+        default_factory=SilhouetteCompletionSummary
+    )
+    primitive_fit: PrimitiveFitSummary = field(default_factory=PrimitiveFitSummary)
 
 
 @dataclass(frozen=True)
@@ -114,10 +125,12 @@ def _resolve_voxel_grid_pinches(
 
 
 def _validate_item_config(cfg: ItemReconstructionConfig) -> None:
-    """Validate belt cropping margin, meshing voxel size, and local plane config."""
+    """Validate belt cropping margin, meshing voxel size, and sub-configs."""
     _validate_non_negative_finite(cfg.belt_z_margin_m, "belt_z_margin_m")
     _validate_positive_finite(cfg.voxel_size_m, "voxel_size_m")
     cfg.local_belt_plane.validate()
+    cfg.silhouette.validate()
+    cfg.primitive_fit.validate()
 
 
 def _filter_points_in_belt_xy(
@@ -362,10 +375,22 @@ def segment_item_above_belt(
     colors: Optional[np.ndarray],
     conveyor_belt: ConveyorBeltBox,
     config: Optional[ItemReconstructionConfig] = None,
+    *,
+    item_capture: Optional[RawCapture] = None,
+    empty_belt_capture: Optional[RawCapture] = None,
+    T_world_pelvis: Optional[np.ndarray] = None,
+    rgbd_icp_transform: Optional[np.ndarray] = None,
 ) -> SegmentedItem:
     """Segment a colored item above the belt into watertight visual mesh and hulls."""
     cfg = config or ItemReconstructionConfig()
     _validate_item_config(cfg)
+    if empty_belt_capture is not None and (
+        item_capture is None or T_world_pelvis is None
+    ):
+        raise ValueError(
+            "empty_belt_capture requires item_capture and T_world_pelvis "
+            "for RGB-D silhouette completion"
+        )
     belt_xy_pts, belt_xy_cols = _filter_points_in_belt_xy(
         points_world, colors, conveyor_belt, cfg
     )
@@ -499,26 +524,63 @@ def segment_item_above_belt(
                 "No item points above belt after local belt-plane cropping"
             )
 
-    leveled_cluster_pts = level_points_to_canonical_belt_top(cluster_pts, active_plane)
-    visual_mesh, local_origin_belt_top, size_xyz = _build_watertight_item_mesh(
-        leveled_cluster_pts, cluster_cols, cfg
-    )
+    leveling = compute_belt_leveling_transform(cluster_pts, active_plane)
+    leveled_cluster_pts = leveling.to_leveled(cluster_pts)
 
-    hulls = decompose_mesh_coacd(visual_mesh, coacd_config=cfg.coacd)
-    if not hulls:
-        fallback_hull = build_convex_hull_trimesh(
-            np.asarray(visual_mesh.vertices, dtype=np.float64)
+    if empty_belt_capture is not None:
+        assert item_capture is not None and T_world_pelvis is not None
+        completion = complete_item_silhouette_from_rgbd(
+            item_capture,
+            empty_belt_capture,
+            T_world_pelvis=T_world_pelvis,
+            conveyor_belt=conveyor_belt,
+            leveling=leveling,
+            leveled_cluster_pts=leveled_cluster_pts,
+            cluster_cols=cluster_cols,
+            voxel_size_m=float(cfg.voxel_size_m),
+            belt_xy_margin_m=float(cfg.belt_xy_margin_m),
+            max_height_above_belt_m=float(cfg.max_height_above_belt_m),
+            rgbd_icp_transform=rgbd_icp_transform,
+            config=cfg.silhouette,
         )
-        if fallback_hull is None:
-            raise ValueError(
-                "CoACD and convex-hull fallback produced 0 valid collision hulls "
-                "for segmented item"
+        working_pts = completion.completed_pts_leveled
+        working_cols = completion.completed_cols
+        silhouette_summary = completion.summary
+    else:
+        working_pts = leveled_cluster_pts
+        working_cols = cluster_cols
+        silhouette_summary = SilhouetteCompletionSummary()
+
+    if cfg.primitive_fit.shape == "freeform":
+        visual_mesh, local_origin_belt_top, size_xyz = _build_watertight_item_mesh(
+            working_pts, working_cols, cfg
+        )
+        hulls = decompose_mesh_coacd(visual_mesh, coacd_config=cfg.coacd)
+        if not hulls:
+            fallback_hull = build_convex_hull_trimesh(
+                np.asarray(visual_mesh.vertices, dtype=np.float64)
             )
-        hulls = [fallback_hull]
+            if fallback_hull is None:
+                raise ValueError(
+                    "CoACD and convex-hull fallback produced 0 valid collision hulls "
+                    "for segmented item"
+                )
+            hulls = [fallback_hull]
+        yaw_rad = 0.0
+        primitive_summary = PrimitiveFitSummary(shape="freeform")
+    else:
+        fitted = fit_item_primitive(working_pts, working_cols, cfg.primitive_fit)
+        visual_mesh = fitted.visual_mesh
+        hulls = fitted.collision_hulls
+        local_origin_belt_top = fitted.local_origin_belt_top
+        size_xyz = fitted.size_xyz
+        yaw_rad = fitted.yaw_rad_belt_top
+        primitive_summary = fitted.summary
 
     r_wb = np.asarray(conveyor_belt.T_world_belt[:3, :3], dtype=np.float64)
     resting_pos_world = conveyor_belt.belt_top_to_world(local_origin_belt_top)
-    resting_quat_xyzw = Rotation.from_matrix(r_wb).as_quat()
+    r_world_item = r_wb @ Rotation.from_euler("z", yaw_rad).as_matrix()
+    resting_quat_xyzw = Rotation.from_matrix(r_world_item).as_quat()
 
     mean_rgb = np.mean(np.asarray(visual_mesh.vertex_colors, dtype=np.float64), axis=0)
     mean_rgb = np.clip(mean_rgb, 0.0, 1.0)
@@ -547,6 +609,8 @@ def segment_item_above_belt(
         candidate_cluster_count=int(candidate_count),
         visual_is_watertight=True,
         local_belt_plane=active_plane.summary(),
+        silhouette_completion=silhouette_summary,
+        primitive_fit=primitive_summary,
     )
 
 
@@ -557,6 +621,7 @@ def reconstruct_item(
     item_name: Optional[str] = None,
     mass_kg: Optional[float] = None,
     config: Optional[ItemReconstructionConfig] = None,
+    empty_belt_capture_dir: Optional[Path | str] = None,
 ) -> ItemReconstructionResult:
     """Segment an item above the fitted belt, mesh + CoACD it, and update scene_meta."""
     cfg = config or ItemReconstructionConfig()
@@ -566,6 +631,11 @@ def reconstruct_item(
         raise ValueError(f"mass_kg must be positive and finite, got {resolved_mass}")
 
     capture = load_raw_capture(capture_dir)
+    empty_belt_capture = (
+        load_raw_capture(empty_belt_capture_dir)
+        if empty_belt_capture_dir is not None
+        else None
+    )
     raw_name = item_name if item_name is not None else (capture.item_name or "")
     resolved_item_name = validate_item_name(raw_name)
 
@@ -599,6 +669,10 @@ def reconstruct_item(
         fused.fused_colors,
         scene_meta.conveyor_belt,
         config=cfg,
+        item_capture=capture,
+        empty_belt_capture=empty_belt_capture,
+        T_world_pelvis=scene_meta.T_world_pelvis,
+        rgbd_icp_transform=fused.icp_transform if fused.icp_applied else None,
     )
 
     cleanup_item_mesh_outputs(scene_dir, resolved_item_name)
@@ -648,4 +722,6 @@ def reconstruct_item(
         collision_hull_count=len(segmented.collision_hulls),
         visual_is_watertight=segmented.visual_is_watertight,
         local_belt_plane=segmented.local_belt_plane,
+        silhouette_completion=segmented.silhouette_completion,
+        primitive_fit=segmented.primitive_fit,
     )

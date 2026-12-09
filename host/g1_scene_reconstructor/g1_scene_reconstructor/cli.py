@@ -11,11 +11,13 @@ from g1_scene_reconstructor.mujoco_runner import run_mujoco_scene
 from g1_scene_reconstructor.pipeline import reconstruct_scene
 from g1_scene_reconstructor.preview import preview_scene
 from g1_scene_reconstructor.types import (
+    VALID_PRIMITIVE_SHAPES,
     ConveyorFitConfig,
     FusionConfig,
     ItemReconstructionConfig,
     LocalBeltPlaneConfig,
     ObstacleMeshConfig,
+    PrimitiveFitConfig,
     ReconstructionConfig,
     RoiBounds,
     SelfFilterConfig,
@@ -300,6 +302,23 @@ def _build_reconstruct_item_parser() -> argparse.ArgumentParser:
             f"(default: {default_cfg.local_belt_plane.max_tilt_deg})"
         ),
     )
+    parser.add_argument(
+        "--empty-belt-capture",
+        default=None,
+        help=(
+            "Optional empty-belt raw_capture directory for RGB-D silhouette "
+            "completion of depth-dropped or depth-collapsed item regions"
+        ),
+    )
+    parser.add_argument(
+        "--shape-fit",
+        choices=VALID_PRIMITIVE_SHAPES,
+        default=default_cfg.primitive_fit.shape,
+        help=(
+            "Optional analytic primitive shape fitting mode "
+            f"(default: {default_cfg.primitive_fit.shape})"
+        ),
+    )
     return parser
 
 
@@ -321,6 +340,7 @@ def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
             enabled=not args.no_local_belt_plane,
             max_tilt_deg=float(args.local_plane_max_tilt),
         ),
+        primitive_fit=PrimitiveFitConfig(shape=str(args.shape_fit)),
         default_mass_kg=float(args.mass),
     )
     result = reconstruct_item(
@@ -329,6 +349,7 @@ def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
         item_name=args.item_name,
         mass_kg=float(args.mass),
         config=cfg,
+        empty_belt_capture_dir=args.empty_belt_capture,
     )
     print(
         f"Reconstructed item '{result.item_name}' -> {result.scene_meta_path}\n"
@@ -340,7 +361,12 @@ def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
         f"  collision_hulls: {result.collision_hull_count}\n"
         f"  local_belt_plane: used={result.local_belt_plane.used} "
         f"(tilt_deg={result.local_belt_plane.tilt_deg:.2f}, "
-        f"inliers={result.local_belt_plane.inlier_count})"
+        f"inliers={result.local_belt_plane.inlier_count})\n"
+        f"  silhouette_completion: used={result.silhouette_completion.used} "
+        f"(pixels={result.silhouette_completion.silhouette_pixel_count}, "
+        f"completed_columns={result.silhouette_completion.completed_column_count})\n"
+        f"  primitive_fit: shape={result.primitive_fit.shape} "
+        f"(yaw_deg={result.primitive_fit.yaw_deg:.2f})"
     )
     return 0
 
