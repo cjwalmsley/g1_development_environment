@@ -14,6 +14,7 @@ from g1_scene_reconstructor.types import (
     ConveyorFitConfig,
     FusionConfig,
     ItemReconstructionConfig,
+    LocalBeltPlaneConfig,
     ObstacleMeshConfig,
     ReconstructionConfig,
     RoiBounds,
@@ -281,6 +282,24 @@ def _build_reconstruct_item_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable bounded point-to-plane ICP (D435i -> Mid-360)",
     )
+    parser.add_argument(
+        "--no-local-belt-plane",
+        action="store_true",
+        help=(
+            "Disable local belt-plane fitting and fall back to flat global "
+            "belt_top Z cropping"
+        ),
+    )
+    parser.add_argument(
+        "--local-plane-max-tilt",
+        type=float,
+        default=default_cfg.local_belt_plane.max_tilt_deg,
+        help=(
+            "Maximum accepted local belt-plane tilt in degrees before falling "
+            "back to flat global belt_top "
+            f"(default: {default_cfg.local_belt_plane.max_tilt_deg})"
+        ),
+    )
     return parser
 
 
@@ -298,6 +317,10 @@ def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
         ),
         belt_z_margin_m=float(args.belt_z_margin),
         voxel_size_m=float(args.voxel_size),
+        local_belt_plane=LocalBeltPlaneConfig(
+            enabled=not args.no_local_belt_plane,
+            max_tilt_deg=float(args.local_plane_max_tilt),
+        ),
         default_mass_kg=float(args.mass),
     )
     result = reconstruct_item(
@@ -314,7 +337,10 @@ def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
         f"  size_xyz: {[round(v, 4) for v in result.entry.size_xyz]}\n"
         f"  visual_triangles: {result.visual_triangle_count} "
         f"(watertight={result.visual_is_watertight})\n"
-        f"  collision_hulls: {result.collision_hull_count}"
+        f"  collision_hulls: {result.collision_hull_count}\n"
+        f"  local_belt_plane: used={result.local_belt_plane.used} "
+        f"(tilt_deg={result.local_belt_plane.tilt_deg:.2f}, "
+        f"inliers={result.local_belt_plane.inlier_count})"
     )
     return 0
 
