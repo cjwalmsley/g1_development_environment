@@ -61,12 +61,21 @@ from g1_scene_reconstructor.preview import (
     build_preview_geometries,
     preview_scene,
 )
+from g1_scene_reconstructor.primitive_fit import (
+    FittedItemPrimitive,
+    fit_item_primitive,
+)
 from g1_scene_reconstructor.self_filter import (
     build_g1_exclusion_volumes,
     compute_self_exclusion_mask,
     filter_g1_self_returns,
 )
+from g1_scene_reconstructor.silhouette_completion import (
+    SilhouetteCompletionResult,
+    complete_item_silhouette_from_rgbd,
+)
 from g1_scene_reconstructor.types import (
+    VALID_PRIMITIVE_SHAPES,
     CameraIntrinsics,
     CoacdConfig,
     ConveyorBeltBox,
@@ -88,6 +97,9 @@ from g1_scene_reconstructor.types import (
     MujocoExportResult,
     ObstacleCloud,
     ObstacleMeshConfig,
+    PrimitiveFitConfig,
+    PrimitiveFitSummary,
+    PrimitiveShape,
     RawCapture,
     ReconstructionConfig,
     ReconstructionResult,
@@ -95,7 +107,11 @@ from g1_scene_reconstructor.types import (
     RoiBounds,
     SceneMeta,
     SelfFilterConfig,
+    SilhouetteCompletionConfig,
+    SilhouetteCompletionSummary,
+    SilhouetteRgbdContext,
     StaticObstacleMeshResult,
+    parse_primitive_shape,
 )
 
 __version__ = "0.1.0"
@@ -107,6 +123,7 @@ __all__ = [
     "ConveyorBeltBox",
     "ConveyorFitConfig",
     "D435_CAMERA_NAME",
+    "FittedItemPrimitive",
     "FloorConfig",
     "FloorModel",
     "FusedCloud",
@@ -128,6 +145,9 @@ __all__ = [
     "ObstacleMeshConfig",
     "ObstacleSurfaceMeshes",
     "PreviewGeometries",
+    "PrimitiveFitConfig",
+    "PrimitiveFitSummary",
+    "PrimitiveShape",
     "RawCapture",
     "ReconstructionConfig",
     "ReconstructionResult",
@@ -137,13 +157,19 @@ __all__ = [
     "SceneMeta",
     "SegmentedItem",
     "SelfFilterConfig",
+    "SilhouetteCompletionConfig",
+    "SilhouetteCompletionResult",
+    "SilhouetteCompletionSummary",
+    "SilhouetteRgbdContext",
     "StaticObstacleMeshResult",
+    "VALID_PRIMITIVE_SHAPES",
     "__version__",
     "backproject_rgbd_frame",
     "build_g1_exclusion_volumes",
     "build_preview_geometries",
     "cleanup_item_mesh_outputs",
     "cleanup_obstacle_mesh_outputs",
+    "complete_item_silhouette_from_rgbd",
     "compute_ankle_sole_points_pelvis",
     "compute_g1_link_transforms",
     "compute_self_exclusion_mask",
@@ -155,9 +181,11 @@ __all__ = [
     "find_default_g1_mjcf",
     "fit_conveyor_belt",
     "fit_floor_and_ground_pelvis",
+    "fit_item_primitive",
     "fuse_sensors",
     "load_raw_capture",
     "load_scene_meta",
+    "parse_primitive_shape",
     "preview_scene",
     "reconstruct_item",
     "reconstruct_obstacle_surface_meshes",

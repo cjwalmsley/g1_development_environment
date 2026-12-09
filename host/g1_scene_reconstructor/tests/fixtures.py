@@ -117,6 +117,86 @@ def _sample_box_surface(
     return np.vstack(faces).astype(np.float64)
 
 
+def _sample_cylinder_surface(
+    center: Tuple[float, float, float],
+    size: Tuple[float, float, float],
+    step: float = 0.008,
+) -> np.ndarray:
+    """Sample a uniform 3D surface grid on an upright cylinder."""
+    cx, cy, cz = center
+    rx = 0.5 * float(size[0])
+    ry = 0.5 * float(size[1])
+    sz = float(size[2])
+    r = 0.5 * (rx + ry)
+    n_radial = max(8, int(math.ceil(2.0 * r / step)) + 1)
+    xs = np.linspace(-r, r, n_radial)
+    ys = np.linspace(-r, r, n_radial)
+    xx, yy = np.meshgrid(xs, ys)
+    disk_mask = (xx.ravel() ** 2 + yy.ravel() ** 2) <= (r + 1e-9) ** 2
+    dx = xx.ravel()[disk_mask]
+    dy = yy.ravel()[disk_mask]
+    parts = [
+        np.column_stack([cx + dx, cy + dy, np.full(len(dx), cz - 0.5 * sz)]),
+        np.column_stack([cx + dx, cy + dy, np.full(len(dx), cz + 0.5 * sz)]),
+    ]
+    n_theta = max(16, int(math.ceil(2.0 * math.pi * r / step)))
+    n_z = max(3, int(math.ceil(sz / step)) + 1)
+    thetas = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    zs = np.linspace(cz - 0.5 * sz, cz + 0.5 * sz, n_z)
+    tt, zz = np.meshgrid(thetas, zs)
+    parts.append(
+        np.column_stack(
+            [
+                cx + r * np.cos(tt.ravel()),
+                cy + r * np.sin(tt.ravel()),
+                zz.ravel(),
+            ]
+        )
+    )
+    return np.vstack(parts).astype(np.float64)
+
+
+def _sample_item_surface(
+    item_shape: str,
+    size_xyz: Tuple[float, float, float],
+    step: float,
+) -> np.ndarray:
+    """Sample item local surface points centered at (0, 0, 0)."""
+    if item_shape == "cylinder":
+        return _sample_cylinder_surface((0.0, 0.0, 0.0), size_xyz, step=step)
+    return _sample_box_surface((0.0, 0.0, 0.0), size_xyz, step=step)
+
+
+def _intact_item_mask(
+    local_pts: np.ndarray,
+    size_xyz: Tuple[float, float, float],
+    dropout_mode: Optional[str],
+) -> np.ndarray:
+    """Return boolean mask of item points whose depth/LiDAR returns are intact."""
+    if dropout_mode is None:
+        return np.ones((len(local_pts),), dtype=bool)
+    r = 0.25 * (float(size_xyz[0]) + float(size_xyz[1]))
+    h = float(size_xyz[2])
+    dropped = (
+        (local_pts[:, 0] > 0.0)
+        | (np.hypot(local_pts[:, 0], local_pts[:, 1]) < 0.65 * r)
+    ) & (local_pts[:, 2] > -0.5 * h + 0.005)
+    return np.asarray(~dropped, dtype=bool)
+
+
+def _collapse_dropped_item_points(
+    local_pts: np.ndarray,
+    intact_mask: np.ndarray,
+    size_xyz: Tuple[float, float, float],
+) -> np.ndarray:
+    """Clamp dropped item points above belt_z_margin_m but below collapse_ratio * h."""
+    h = float(size_xyz[2])
+    collapsed_height_m = min(0.50 * h, max(0.022, 0.45 * h))
+    collapsed_pts = np.array(local_pts[~intact_mask], dtype=np.float64, copy=True)
+    collapsed_pts[:, 2] = np.minimum(collapsed_pts[:, 2], -0.5 * h + collapsed_height_m)
+    return collapsed_pts
+
+
 def build_volumetric_conveyor_obstacles(
     belt: SyntheticBeltSpec,
     *,
@@ -306,6 +386,13 @@ def _build_synthetic_raw_capture(
     item_center_belt_xy: Tuple[float, float] = (0.0, 0.0),
     item_size_xyz: Optional[Tuple[float, float, float]] = None,
     item_rgb: Tuple[int, int, int] = (230, 95, 35),
+    item_shape: str = "box",
+    item_yaw_deg: float = 0.0,
+    item_depth_dropout_mode: Optional[str] = None,
+    extra_belt_rgb_patch: bool = False,
+    cast_shadow_offset_belt_xy: Optional[Tuple[float, float]] = None,
+    cast_shadow_size_xy: Tuple[float, float] = (0.09, 0.08),
+    cast_shadow_rgb: Optional[Tuple[int, int, int]] = None,
     include_stray_noise: bool = False,
     pelvis_pitch_deg: float = 2.5,
     pelvis_roll_deg: float = -1.5,
@@ -318,6 +405,7 @@ def _build_synthetic_raw_capture(
     belt_tilt_pitch_deg: float = 0.0,
     belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    dense_belt_rgbd: bool = False,
     rgbd_perturbation_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     include_self_returns: bool = True,
@@ -487,8 +575,26 @@ def _build_synthetic_raw_capture(
 
     item_center_world: Optional[np.ndarray] = None
     item_world_pts: Optional[np.ndarray] = None
+    r_item_belt = Rotation.from_euler("z", item_yaw_deg, degrees=True).as_matrix()
+    r_item_world = r_belt @ r_item_belt
     if item_size_xyz is not None:
-        item_local = _sample_box_surface((0.0, 0.0, 0.0), item_size_xyz, step=0.008)
+        item_local_raw = _sample_item_surface(item_shape, item_size_xyz, step=0.008)
+        intact_lidar = _intact_item_mask(
+            item_local_raw, item_size_xyz, item_depth_dropout_mode
+        )
+        if item_depth_dropout_mode == "partial_depth_collapse" and not np.all(
+            intact_lidar
+        ):
+            item_local = np.vstack(
+                [
+                    item_local_raw[intact_lidar],
+                    _collapse_dropped_item_points(
+                        item_local_raw, intact_lidar, item_size_xyz
+                    ),
+                ]
+            )
+        else:
+            item_local = item_local_raw[intact_lidar]
         item_center_local_belt = np.array(
             [
                 float(item_center_belt_xy[0]),
@@ -498,7 +604,9 @@ def _build_synthetic_raw_capture(
             dtype=np.float64,
         )
         item_center_world = belt_center_world + r_belt @ item_center_local_belt
-        item_world_pts = (item_local @ r_belt.T + item_center_world).astype(np.float32)
+        item_world_pts = (item_local @ r_item_world.T + item_center_world).astype(
+            np.float32
+        )
         world_clouds.append(item_world_pts)
 
     if include_stray_noise:
@@ -579,8 +687,9 @@ def _build_synthetic_raw_capture(
     depth_m = np.zeros((height, width), dtype=np.float32)
 
     # Dense belt grid + side rails for crisp RGB-D back-projection & ICP coverage.
-    bx_d = np.linspace(-belt_length / 2.0, belt_length / 2.0, 90)
-    by_d = np.linspace(-belt_width / 2.0, belt_width / 2.0, 45)
+    nx_belt_d, ny_belt_d = (300, 115) if dense_belt_rgbd else (90, 45)
+    bx_d = np.linspace(-belt_length / 2.0, belt_length / 2.0, nx_belt_d)
+    by_d = np.linspace(-belt_width / 2.0, belt_width / 2.0, ny_belt_d)
     bxx_d, byy_d = np.meshgrid(bx_d, by_d)
     belt_dense_local = np.column_stack(
         [bxx_d.ravel(), byy_d.ravel(), np.zeros(bxx_d.size)]
@@ -612,37 +721,124 @@ def _build_synthetic_raw_capture(
                 np.tile(np.array([90, 90, 95], dtype=np.uint8), (len(rail_d_world), 1))
             )
 
+    if extra_belt_rgb_patch:
+        px = np.linspace(-0.42, -0.28, 35)
+        py = np.linspace(0.05, 0.16, 30)
+        pxx, pyy = np.meshgrid(px, py)
+        patch_local = np.column_stack(
+            [pxx.ravel(), pyy.ravel(), np.full(pxx.size, 0.001)]
+        )
+        patch_world = (patch_local @ r_belt.T + belt_center_world).astype(np.float64)
+        rgbd_world_parts.append(patch_world)
+        rgbd_color_parts.append(
+            np.tile(np.array([220, 40, 200], dtype=np.uint8), (len(patch_world), 1))
+        )
+
+    if cast_shadow_offset_belt_xy is not None:
+        sx_sh, sy_sh = cast_shadow_size_xy
+        nx_sh = max(8, int(math.ceil(float(sx_sh) / 0.003)) + 1)
+        ny_sh = max(8, int(math.ceil(float(sy_sh) / 0.003)) + 1)
+        sh_x = np.linspace(
+            float(cast_shadow_offset_belt_xy[0]) - 0.5 * float(sx_sh),
+            float(cast_shadow_offset_belt_xy[0]) + 0.5 * float(sx_sh),
+            nx_sh,
+        )
+        sh_y = np.linspace(
+            float(cast_shadow_offset_belt_xy[1]) - 0.5 * float(sy_sh),
+            float(cast_shadow_offset_belt_xy[1]) + 0.5 * float(sy_sh),
+            ny_sh,
+        )
+        sxx, syy = np.meshgrid(sh_x, sh_y)
+        shadow_local = np.column_stack(
+            [sxx.ravel(), syy.ravel(), np.full(sxx.size, 0.001)]
+        )
+        shadow_world = (shadow_local @ r_belt.T + belt_center_world).astype(np.float64)
+        shadow_rgb = (
+            cast_shadow_rgb
+            if cast_shadow_rgb is not None
+            else tuple(int(round(0.5 * c)) for c in belt_rgb)
+        )
+        rgbd_world_parts.append(shadow_world)
+        rgbd_color_parts.append(
+            np.tile(np.array(shadow_rgb, dtype=np.uint8), (len(shadow_world), 1))
+        )
+
+    dropped_dense_world: Optional[np.ndarray] = None
     if item_world_pts is not None and item_size_xyz is not None:
-        item_dense_local = _sample_box_surface(
-            (0.0, 0.0, 0.0), item_size_xyz, step=0.004
+        item_dense_raw = _sample_item_surface(item_shape, item_size_xyz, step=0.004)
+        intact_dense = _intact_item_mask(
+            item_dense_raw, item_size_xyz, item_depth_dropout_mode
         )
+        item_dense_local = item_dense_raw[intact_dense]
         assert item_center_world is not None
-        item_dense_world = (item_dense_local @ r_belt.T + item_center_world).astype(
-            np.float64
-        )
+        item_dense_world = (
+            item_dense_local @ r_item_world.T + item_center_world
+        ).astype(np.float64)
         rgbd_world_parts.append(item_dense_world)
         rgbd_color_parts.append(
             np.tile(np.array(item_rgb, dtype=np.uint8), (len(item_dense_world), 1))
         )
+        if item_depth_dropout_mode == "partial_depth_collapse" and not np.all(
+            intact_dense
+        ):
+            collapsed_dense_local = _collapse_dropped_item_points(
+                item_dense_raw, intact_dense, item_size_xyz
+            )
+            collapsed_dense_world = (
+                collapsed_dense_local @ r_item_world.T + item_center_world
+            ).astype(np.float64)
+            rgbd_world_parts.append(collapsed_dense_world)
+            rgbd_color_parts.append(
+                np.tile(
+                    np.array(item_rgb, dtype=np.uint8),
+                    (len(collapsed_dense_world), 1),
+                )
+            )
+        if not np.all(intact_dense):
+            dropped_dense_world = (
+                item_dense_raw[~intact_dense] @ r_item_world.T + item_center_world
+            ).astype(np.float64)
 
     rgbd_pts_world = np.concatenate(rgbd_world_parts, axis=0)
     rgbd_cols_arr = np.concatenate(rgbd_color_parts, axis=0)
-    pts_cam = _transform_points(rgbd_pts_world, t_cam_true_world).astype(np.float64)
-    in_front = pts_cam[:, 2] > 0.15
-    pts_cam = pts_cam[in_front]
-    rgbd_cols_arr = rgbd_cols_arr[in_front]
-    u = np.rint(fx_c * (pts_cam[:, 0] / pts_cam[:, 2]) + cx_c).astype(np.int64)
-    v = np.rint(fy_c * (pts_cam[:, 1] / pts_cam[:, 2]) + cy_c).astype(np.int64)
-    valid = (u >= 1) & (u < width - 1) & (v >= 1) & (v < height - 1)
-    for ui, vi, zi, col_i in zip(
-        u[valid], v[valid], pts_cam[valid, 2], rgbd_cols_arr[valid]
-    ):
-        for dv in (-1, 0, 1):
-            for du in (-1, 0, 1):
-                cur = depth_m[vi + dv, ui + du]
-                if cur == 0.0 or zi < cur:
-                    depth_m[vi + dv, ui + du] = float(zi)
-                    rgb_img[vi + dv, ui + du] = col_i
+
+    def _splat_to_rgbd(
+        pts_world: np.ndarray,
+        cols_arr: Optional[np.ndarray],
+        *,
+        fixed_rgb: Optional[np.ndarray] = None,
+        clear_depth: bool = False,
+    ) -> None:
+        pts_cam = _transform_points(pts_world, t_cam_true_world).astype(np.float64)
+        in_front = pts_cam[:, 2] > 0.15
+        pts_cam = pts_cam[in_front]
+        u = np.rint(fx_c * (pts_cam[:, 0] / pts_cam[:, 2]) + cx_c).astype(np.int64)
+        v = np.rint(fy_c * (pts_cam[:, 1] / pts_cam[:, 2]) + cy_c).astype(np.int64)
+        valid = (u >= 1) & (u < width - 1) & (v >= 1) & (v < height - 1)
+        if cols_arr is not None:
+            cols_valid = cols_arr[in_front][valid]
+        else:
+            assert fixed_rgb is not None
+            cols_valid = np.tile(fixed_rgb, (int(np.sum(valid)), 1))
+        for ui, vi, zi, col_i in zip(u[valid], v[valid], pts_cam[valid, 2], cols_valid):
+            for dv in (-1, 0, 1):
+                for du in (-1, 0, 1):
+                    cur = depth_m[vi + dv, ui + du]
+                    if cur == 0.0 or zi < cur:
+                        rgb_img[vi + dv, ui + du] = col_i
+                        if clear_depth:
+                            depth_m[vi + dv, ui + du] = 0.0
+                        elif fixed_rgb is None:
+                            depth_m[vi + dv, ui + du] = float(zi)
+
+    _splat_to_rgbd(rgbd_pts_world, rgbd_cols_arr)
+    if dropped_dense_world is not None and len(dropped_dense_world) > 0:
+        _splat_to_rgbd(
+            dropped_dense_world,
+            None,
+            fixed_rgb=np.array(item_rgb, dtype=np.uint8),
+            clear_depth=(item_depth_dropout_mode == "interior_dropout"),
+        )
 
     # Also inject a few self-returns very close to the camera (<0.25m or shoulder area).
     np.savez(
@@ -772,6 +968,7 @@ def create_synthetic_raw_capture(
     belt_tilt_pitch_deg: float = 0.0,
     belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    dense_belt_rgbd: bool = False,
     rgbd_perturbation_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     include_self_returns: bool = True,
@@ -792,7 +989,10 @@ def create_synthetic_raw_capture(
         belt_length=belt_length,
         belt_width=belt_width,
         belt_yaw_deg=belt_yaw_deg,
+        belt_tilt_pitch_deg=belt_tilt_pitch_deg,
+        belt_tilt_roll_deg=belt_tilt_roll_deg,
         belt_rgb=belt_rgb,
+        dense_belt_rgbd=dense_belt_rgbd,
         rgbd_perturbation_xyz=rgbd_perturbation_xyz,
         rgbd_perturbation_rpy_deg=rgbd_perturbation_rpy_deg,
         include_self_returns=include_self_returns,
@@ -812,6 +1012,13 @@ def create_synthetic_item_raw_capture(
     item_size_xyz: Tuple[float, float, float] = (0.14, 0.09, 0.07),
     item_offset_belt_xy: Tuple[float, float] = (0.0, 0.0),
     item_rgb: Tuple[int, int, int] = (230, 95, 35),
+    item_shape: str = "box",
+    item_yaw_deg: float = 0.0,
+    item_depth_dropout_mode: Optional[str] = None,
+    extra_belt_rgb_patch: bool = False,
+    cast_shadow_offset_belt_xy: Optional[Tuple[float, float]] = None,
+    cast_shadow_size_xy: Tuple[float, float] = (0.09, 0.08),
+    cast_shadow_rgb: Optional[Tuple[int, int, int]] = None,
     include_stray_noise: bool = True,
     empty_item: bool = False,
     pelvis_pitch_deg: float = 2.5,
@@ -825,6 +1032,7 @@ def create_synthetic_item_raw_capture(
     belt_tilt_pitch_deg: float = 0.0,
     belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    dense_belt_rgbd: bool = False,
     include_self_returns: bool = True,
     include_obstacles: bool = True,
     volumetric_obstacles: bool = True,
@@ -840,6 +1048,13 @@ def create_synthetic_item_raw_capture(
         item_center_belt_xy=item_offset_belt_xy,
         item_size_xyz=None if empty_item else item_size_xyz,
         item_rgb=item_rgb,
+        item_shape=item_shape,
+        item_yaw_deg=item_yaw_deg,
+        item_depth_dropout_mode=item_depth_dropout_mode,
+        extra_belt_rgb_patch=extra_belt_rgb_patch,
+        cast_shadow_offset_belt_xy=cast_shadow_offset_belt_xy,
+        cast_shadow_size_xy=cast_shadow_size_xy,
+        cast_shadow_rgb=cast_shadow_rgb,
         include_stray_noise=include_stray_noise,
         pelvis_pitch_deg=pelvis_pitch_deg,
         pelvis_roll_deg=pelvis_roll_deg,
@@ -852,6 +1067,7 @@ def create_synthetic_item_raw_capture(
         belt_tilt_pitch_deg=belt_tilt_pitch_deg,
         belt_tilt_roll_deg=belt_tilt_roll_deg,
         belt_rgb=belt_rgb,
+        dense_belt_rgbd=dense_belt_rgbd,
         include_self_returns=include_self_returns,
         include_obstacles=include_obstacles,
         volumetric_obstacles=volumetric_obstacles,
@@ -861,6 +1077,7 @@ def create_synthetic_item_raw_capture(
     r_belt = _belt_rotation_matrix(
         belt_yaw_deg, belt_tilt_pitch_deg, belt_tilt_roll_deg
     )
+    r_item = r_belt @ Rotation.from_euler("z", item_yaw_deg, degrees=True).as_matrix()
     resolved_center = (
         item_center_world
         if item_center_world is not None
@@ -872,7 +1089,7 @@ def create_synthetic_item_raw_capture(
         item_name=item_name,
         item_center_world=resolved_center,
         item_size_xyz=item_size_xyz,
-        item_rotation_world=r_belt,
+        item_rotation_world=r_item,
         item_rgb=item_rgb,
         belt_top_z_world=belt_top_z,
         scene_ground_truth=gt,

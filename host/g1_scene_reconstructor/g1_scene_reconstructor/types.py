@@ -4,13 +4,33 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
 
 import numpy as np
 
 _ITEM_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _RESERVED_ITEM_NAMES = frozenset({"floor", "conveyor_belt"})
 _RESERVED_ITEM_PREFIXES = ("static_obstacle_",)
+PrimitiveShape = Literal["freeform", "cylinder", "box"]
+VALID_PRIMITIVE_SHAPES: Tuple[PrimitiveShape, ...] = (
+    "freeform",
+    "cylinder",
+    "box",
+)
+
+
+def parse_primitive_shape(value: str) -> PrimitiveShape:
+    """Parse and validate a primitive shape literal."""
+    if value == "freeform":
+        return "freeform"
+    if value == "cylinder":
+        return "cylinder"
+    if value == "box":
+        return "box"
+    raise ValueError(
+        f"primitive_fit.shape must be one of {VALID_PRIMITIVE_SHAPES}, "
+        f"got {value!r}"
+    )
 
 
 def _parse_finite_floats(
@@ -814,6 +834,13 @@ def _validate_non_negative_finite(value: float, name: str) -> None:
         raise ValueError(f"{name} must be finite and non-negative, got {value}")
 
 
+def _validate_percentile(value: float, name: str) -> None:
+    """Validate that a percentile parameter is finite in (0, 100]."""
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0 or val > 100.0:
+        raise ValueError(f"{name} must be finite in (0, 100], got {value}")
+
+
 @dataclass(frozen=True)
 class LocalBeltPlaneConfig:
     """Parameters for robust local belt-plane fitting and fallback."""
@@ -862,6 +889,139 @@ class LocalBeltPlaneConfig:
             )
 
 
+@dataclass(frozen=True)
+class SilhouetteCompletionConfig:
+    """Parameters for empty-belt RGB-D silhouette completion of items."""
+
+    rgb_diff_threshold: float = 35.0
+    depth_diff_threshold_m: float = 0.015
+    min_depth_m: float = 0.20
+    max_depth_m: float = 2.50
+    max_frames: int = 9
+    morph_kernel_px: int = 5
+    min_silhouette_pixels: int = 40
+    height_percentile: float = 90.0
+    collapse_ratio: float = 0.65
+    footprint_grid_step_m: float = 0.0
+    max_camera_translation_diff_m: float = 0.02
+    max_camera_rotation_diff_deg: float = 2.0
+    suppress_cast_shadows: bool = True
+    shadow_min_lum_ratio: float = 0.20
+    shadow_max_chroma_deg: float = 10.0
+
+    def validate(self) -> None:
+        """Validate RGB-D silhouette completion thresholds and bounds."""
+        _validate_positive_finite(
+            self.rgb_diff_threshold, "silhouette.rgb_diff_threshold"
+        )
+        _validate_positive_finite(
+            self.depth_diff_threshold_m, "silhouette.depth_diff_threshold_m"
+        )
+        _validate_positive_finite(self.min_depth_m, "silhouette.min_depth_m")
+        _validate_positive_finite(self.max_depth_m, "silhouette.max_depth_m")
+        if float(self.max_depth_m) <= float(self.min_depth_m):
+            raise ValueError(
+                "silhouette.max_depth_m must be > silhouette.min_depth_m, "
+                f"got {self.max_depth_m} <= {self.min_depth_m}"
+            )
+        if int(self.max_frames) < 1:
+            raise ValueError(
+                f"silhouette.max_frames must be >= 1, got {self.max_frames}"
+            )
+        k = int(self.morph_kernel_px)
+        if k < 0 or (k > 0 and k % 2 == 0):
+            raise ValueError(
+                "silhouette.morph_kernel_px must be 0 or a positive odd integer, "
+                f"got {self.morph_kernel_px}"
+            )
+        if int(self.min_silhouette_pixels) < 1:
+            raise ValueError(
+                "silhouette.min_silhouette_pixels must be >= 1, "
+                f"got {self.min_silhouette_pixels}"
+            )
+        _validate_percentile(self.height_percentile, "silhouette.height_percentile")
+        cr = float(self.collapse_ratio)
+        if not math.isfinite(cr) or cr <= 0.0 or cr > 1.0:
+            raise ValueError(
+                "silhouette.collapse_ratio must be finite in (0, 1.0], "
+                f"got {self.collapse_ratio}"
+            )
+        _validate_non_negative_finite(
+            self.footprint_grid_step_m, "silhouette.footprint_grid_step_m"
+        )
+        _validate_non_negative_finite(
+            self.max_camera_translation_diff_m,
+            "silhouette.max_camera_translation_diff_m",
+        )
+        max_cam_rot = float(self.max_camera_rotation_diff_deg)
+        if not math.isfinite(max_cam_rot) or max_cam_rot < 0.0 or max_cam_rot > 180.0:
+            raise ValueError(
+                "silhouette.max_camera_rotation_diff_deg must be finite in "
+                f"[0, 180], got {self.max_camera_rotation_diff_deg}"
+            )
+        min_lr = float(self.shadow_min_lum_ratio)
+        if not math.isfinite(min_lr) or min_lr < 0.0 or min_lr >= 1.0:
+            raise ValueError(
+                "silhouette.shadow_min_lum_ratio must be finite in [0.0, 1.0), "
+                f"got {self.shadow_min_lum_ratio}"
+            )
+        max_chroma = float(self.shadow_max_chroma_deg)
+        if not math.isfinite(max_chroma) or max_chroma < 0.0 or max_chroma > 90.0:
+            raise ValueError(
+                "silhouette.shadow_max_chroma_deg must be finite in [0.0, 90.0], "
+                f"got {self.shadow_max_chroma_deg}"
+            )
+
+
+@dataclass(frozen=True)
+class SilhouetteRgbdContext:
+    """Co-dependent RGB-D inputs for empty-belt silhouette completion."""
+
+    item_capture: RawCapture
+    empty_belt_capture: RawCapture
+    T_world_pelvis: np.ndarray
+    rgbd_icp_transform: Optional[np.ndarray] = None
+
+
+@dataclass(frozen=True)
+class SilhouetteCompletionSummary:
+    """Diagnostics for optional empty-belt RGB-D silhouette completion."""
+
+    used: bool = False
+    silhouette_pixel_count: int = 0
+    completed_column_count: int = 0
+    target_height_m: float = 0.0
+
+
+@dataclass(frozen=True)
+class PrimitiveFitConfig:
+    """Parameters for optional analytic primitive fitting of segmented items."""
+
+    shape: PrimitiveShape = "freeform"
+    cylinder_sections: int = 32
+    height_percentile: float = 95.0
+
+    def validate(self) -> None:
+        """Validate primitive fitting shape selection and parameters."""
+        parse_primitive_shape(self.shape)
+        if int(self.cylinder_sections) < 8:
+            raise ValueError(
+                "primitive_fit.cylinder_sections must be >= 8, "
+                f"got {self.cylinder_sections}"
+            )
+        _validate_percentile(self.height_percentile, "primitive_fit.height_percentile")
+
+
+@dataclass(frozen=True)
+class PrimitiveFitSummary:
+    """Diagnostics for optional primitive shape fitting on a segmented item."""
+
+    shape: PrimitiveShape = "freeform"
+    radius_m: Optional[float] = None
+    height_m: Optional[float] = None
+    yaw_deg: float = 0.0
+
+
 @dataclass
 class ItemReconstructionConfig:
     """Parameters for above-belt item segmentation, meshing, and CoACD."""
@@ -898,6 +1058,10 @@ class ItemReconstructionConfig:
         )
     )
     local_belt_plane: LocalBeltPlaneConfig = field(default_factory=LocalBeltPlaneConfig)
+    silhouette: SilhouetteCompletionConfig = field(
+        default_factory=SilhouetteCompletionConfig
+    )
+    primitive_fit: PrimitiveFitConfig = field(default_factory=PrimitiveFitConfig)
     default_mass_kg: float = 0.25
     default_friction: Tuple[float, float, float] = (1.0, 0.005, 0.0001)
 
@@ -932,6 +1096,10 @@ class ItemReconstructionResult:
     local_belt_plane: LocalBeltPlaneSummary = field(
         default_factory=LocalBeltPlaneSummary
     )
+    silhouette_completion: SilhouetteCompletionSummary = field(
+        default_factory=SilhouetteCompletionSummary
+    )
+    primitive_fit: PrimitiveFitSummary = field(default_factory=PrimitiveFitSummary)
 
 
 @dataclass

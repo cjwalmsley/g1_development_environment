@@ -211,17 +211,64 @@ def fit_local_plane_around_cluster(
     return fit_robust_belt_plane(surrounding_pts, plane_cfg)
 
 
-def level_points_to_canonical_belt_top(
+@dataclass(frozen=True)
+class BeltLevelingTransform:
+    """Invertible rigid leveling transform from local belt plane to canonical Z=0."""
+
+    is_fitted: bool
+    base_pivot: np.ndarray
+    target_pivot: np.ndarray
+    r_align: np.ndarray
+
+    def to_leveled(self, points_belt_top: np.ndarray) -> np.ndarray:
+        """Transform belt_top points onto the leveled canonical Z=0 plane."""
+        pts = np.asarray(points_belt_top, dtype=np.float64)
+        if not self.is_fitted or len(pts) == 0:
+            return pts
+        return np.asarray(
+            (pts - self.base_pivot) @ self.r_align.T + self.target_pivot,
+            dtype=np.float64,
+        )
+
+    def from_leveled(self, points_leveled: np.ndarray) -> np.ndarray:
+        """Inverse transform from leveled canonical Z=0 plane back to belt_top."""
+        pts = np.asarray(points_leveled, dtype=np.float64)
+        if not self.is_fitted or len(pts) == 0:
+            return pts
+        return np.asarray(
+            (pts - self.target_pivot) @ self.r_align + self.base_pivot,
+            dtype=np.float64,
+        )
+
+    def rotate_vectors_to_leveled(self, vectors_belt_top: np.ndarray) -> np.ndarray:
+        """Rotate direction vectors from belt_top frame into leveled frame."""
+        vecs = np.asarray(vectors_belt_top, dtype=np.float64)
+        if not self.is_fitted or len(vecs) == 0:
+            return vecs
+        return np.asarray(vecs @ self.r_align.T, dtype=np.float64)
+
+
+def compute_belt_leveling_transform(
     cluster_pts: np.ndarray, plane: BeltPlane
-) -> np.ndarray:
-    """Rigidly level cluster points from the fitted local plane onto canonical Z=0."""
+) -> BeltLevelingTransform:
+    """Compute rigid leveling transform from local belt plane to canonical Z=0."""
+    zeros = np.zeros(3, dtype=np.float64)
+    eye = np.eye(3, dtype=np.float64)
     if not plane.is_fitted or len(cluster_pts) == 0:
-        return cluster_pts
-    centroid = np.mean(cluster_pts, axis=0)
+        return BeltLevelingTransform(
+            is_fitted=False,
+            base_pivot=zeros,
+            target_pivot=zeros,
+            r_align=eye,
+        )
+    centroid = np.mean(np.asarray(cluster_pts, dtype=np.float64), axis=0)
     h_centroid = float(np.dot(plane.normal, centroid) + plane.d)
-    base_pivot = centroid - h_centroid * plane.normal
+    base_pivot = np.asarray(centroid - h_centroid * plane.normal, dtype=np.float64)
     r_align = rotation_align_normal_to_z(plane.normal)
     target_pivot = np.array([base_pivot[0], base_pivot[1], 0.0], dtype=np.float64)
-    return np.asarray(
-        (cluster_pts - base_pivot) @ r_align.T + target_pivot, dtype=np.float64
+    return BeltLevelingTransform(
+        is_fitted=True,
+        base_pivot=base_pivot,
+        target_pivot=target_pivot,
+        r_align=r_align,
     )
