@@ -8,8 +8,8 @@ realsense_init_defaults() {
     REALSENSE_DEPTH_PROFILE="${REALSENSE_DEPTH_PROFILE:-848x480x15}"
     REALSENSE_HOLE_FILLING_ENABLE="${REALSENSE_HOLE_FILLING_ENABLE:-true}"
     REALSENSE_HOLE_FILLING_MODE="${REALSENSE_HOLE_FILLING_MODE:-}"
-    REALSENSE_DEPTH_VISUAL_PRESET="${REALSENSE_DEPTH_VISUAL_PRESET:-high_density}"
-    REALSENSE_LASER_POWER="${REALSENSE_LASER_POWER:-150}"
+    REALSENSE_DEPTH_VISUAL_PRESET="${REALSENSE_DEPTH_VISUAL_PRESET-high_density}"
+    REALSENSE_LASER_POWER="${REALSENSE_LASER_POWER-150}"
     REALSENSE_DEPTH_AUTO_EXPOSURE="${REALSENSE_DEPTH_AUTO_EXPOSURE:-}"
     REALSENSE_DEPTH_EXPOSURE="${REALSENSE_DEPTH_EXPOSURE:-}"
     REALSENSE_DEPTH_GAIN="${REALSENSE_DEPTH_GAIN:-}"
@@ -141,6 +141,48 @@ realsense_resolve_auto_exposure() {
     fi
 }
 
+realsense_resolve_stream_exposure() {
+    local stream="$1"
+    local exp_min="$2"
+    local exp_max="$3"
+    local gain_min="$4"
+    local gain_max="$5"
+
+    local exp_var="REALSENSE_${stream}_EXPOSURE"
+    local gain_var="REALSENSE_${stream}_GAIN"
+    local auto_var="REALSENSE_${stream}_AUTO_EXPOSURE"
+    local exp_raw="${!exp_var}"
+    local gain_raw="${!gain_var}"
+    local auto_raw="${!auto_var}"
+
+    local exp_resolved=""
+    if [[ -n "${exp_raw}" ]]; then
+        exp_resolved="$(
+            realsense_validate_int_range "${exp_var}" "${exp_raw}" "${exp_min}" "${exp_max}"
+        )" || return 1
+    fi
+
+    local gain_resolved=""
+    if [[ -n "${gain_raw}" ]]; then
+        gain_resolved="$(
+            realsense_validate_int_range "${gain_var}" "${gain_raw}" "${gain_min}" "${gain_max}"
+        )" || return 1
+    fi
+
+    local auto_resolved
+    auto_resolved="$(
+        realsense_resolve_auto_exposure \
+            "REALSENSE_${stream}" \
+            "${auto_raw}" \
+            "${exp_resolved}" \
+            "${gain_resolved}"
+    )" || return 1
+
+    printf -v "REALSENSE_RESOLVED_${stream}_EXPOSURE" '%s' "${exp_resolved}"
+    printf -v "REALSENSE_RESOLVED_${stream}_GAIN" '%s' "${gain_resolved}"
+    printf -v "REALSENSE_RESOLVED_${stream}_AUTO_EXPOSURE" '%s' "${auto_resolved}"
+}
+
 realsense_resolve_config() {
     REALSENSE_RESOLVED_HOLE_FILLING_ENABLE="$(
         realsense_normalize_bool "REALSENSE_HOLE_FILLING_ENABLE" "${REALSENSE_HOLE_FILLING_ENABLE}"
@@ -167,49 +209,8 @@ realsense_resolve_config() {
         )" || return 1
     fi
 
-    REALSENSE_RESOLVED_DEPTH_EXPOSURE=""
-    if [[ -n "${REALSENSE_DEPTH_EXPOSURE}" ]]; then
-        REALSENSE_RESOLVED_DEPTH_EXPOSURE="$(
-            realsense_validate_int_range "REALSENSE_DEPTH_EXPOSURE" "${REALSENSE_DEPTH_EXPOSURE}" 1 166000
-        )" || return 1
-    fi
-
-    REALSENSE_RESOLVED_DEPTH_GAIN=""
-    if [[ -n "${REALSENSE_DEPTH_GAIN}" ]]; then
-        REALSENSE_RESOLVED_DEPTH_GAIN="$(
-            realsense_validate_int_range "REALSENSE_DEPTH_GAIN" "${REALSENSE_DEPTH_GAIN}" 16 248
-        )" || return 1
-    fi
-
-    REALSENSE_RESOLVED_DEPTH_AUTO_EXPOSURE="$(
-        realsense_resolve_auto_exposure \
-            "REALSENSE_DEPTH" \
-            "${REALSENSE_DEPTH_AUTO_EXPOSURE}" \
-            "${REALSENSE_RESOLVED_DEPTH_EXPOSURE}" \
-            "${REALSENSE_RESOLVED_DEPTH_GAIN}"
-    )" || return 1
-
-    REALSENSE_RESOLVED_COLOR_EXPOSURE=""
-    if [[ -n "${REALSENSE_COLOR_EXPOSURE}" ]]; then
-        REALSENSE_RESOLVED_COLOR_EXPOSURE="$(
-            realsense_validate_int_range "REALSENSE_COLOR_EXPOSURE" "${REALSENSE_COLOR_EXPOSURE}" 1 10000
-        )" || return 1
-    fi
-
-    REALSENSE_RESOLVED_COLOR_GAIN=""
-    if [[ -n "${REALSENSE_COLOR_GAIN}" ]]; then
-        REALSENSE_RESOLVED_COLOR_GAIN="$(
-            realsense_validate_int_range "REALSENSE_COLOR_GAIN" "${REALSENSE_COLOR_GAIN}" 0 128
-        )" || return 1
-    fi
-
-    REALSENSE_RESOLVED_COLOR_AUTO_EXPOSURE="$(
-        realsense_resolve_auto_exposure \
-            "REALSENSE_COLOR" \
-            "${REALSENSE_COLOR_AUTO_EXPOSURE}" \
-            "${REALSENSE_RESOLVED_COLOR_EXPOSURE}" \
-            "${REALSENSE_RESOLVED_COLOR_GAIN}"
-    )" || return 1
+    realsense_resolve_stream_exposure "DEPTH" 1 166000 16 248 || return 1
+    realsense_resolve_stream_exposure "COLOR" 1 10000 0 128 || return 1
 }
 
 # Parse shared camera/depth CLI flags.
@@ -266,7 +267,7 @@ realsense_parse_common_flag() {
         printf -v "${target_var}" '%s' "${val}"
         REALSENSE_PARSED_SHIFT=1
     else
-        if [[ -z "${next_arg}" || "${next_arg}" == -* ]]; then
+        if [[ -z "${next_arg}" || "${next_arg}" == --* ]]; then
             echo "Error: ${flag} requires a value." >&2
             return 2
         fi

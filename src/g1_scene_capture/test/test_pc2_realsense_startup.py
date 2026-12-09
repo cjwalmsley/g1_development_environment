@@ -43,6 +43,33 @@ RS_LAUNCH_ALLOWED_ARGS = frozenset(
     }
 )
 
+OPTIONAL_REALSENSE_ENV_VARS = (
+    "REALSENSE_HOLE_FILLING_MODE",
+    "REALSENSE_DEPTH_AUTO_EXPOSURE",
+    "REALSENSE_DEPTH_EXPOSURE",
+    "REALSENSE_DEPTH_GAIN",
+    "REALSENSE_COLOR_AUTO_EXPOSURE",
+    "REALSENSE_COLOR_EXPOSURE",
+    "REALSENSE_COLOR_GAIN",
+)
+
+
+def _write_argv_logger_stub(bin_path, log_path, pre_hook="", arg_hook=""):
+    """Write a bash stub script that logs argv line-by-line to log_path."""
+    bin_path.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"{pre_hook}"
+        f': > "{log_path}"\n'
+        'for arg in "$@"; do\n'
+        f'    printf "%s\\n" "$arg" >> "{log_path}"\n'
+        f"{arg_hook}"
+        "done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    bin_path.chmod(0o755)
+
 
 def _install_stub_ros2(tmp_path):
     """Install a stub ros2 CLI that records arguments and snapshots config_file."""
@@ -51,24 +78,18 @@ def _install_stub_ros2(tmp_path):
     args_log = tmp_path / "ros2_args.log"
     copied_yaml = tmp_path / "captured_config.yaml"
 
-    ros2_bin = bin_dir / "ros2"
-    ros2_bin.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f': > "{args_log}"\n'
-        'for arg in "$@"; do\n'
-        f'    printf "%s\\n" "$arg" >> "{args_log}"\n'
-        '    if [[ "$arg" == config_file:=* ]]; then\n'
-        '        cfg="${arg#config_file:=}"\n'
-        '        if [[ -f "$cfg" ]]; then\n'
-        f'            cp "$cfg" "{copied_yaml}"\n'
-        "        fi\n"
-        "    fi\n"
-        "done\n"
-        "exit 0\n",
-        encoding="utf-8",
+    _write_argv_logger_stub(
+        bin_dir / "ros2",
+        args_log,
+        arg_hook=(
+            '    if [[ "$arg" == config_file:=* ]]; then\n'
+            '        cfg="${arg#config_file:=}"\n'
+            '        if [[ -f "$cfg" ]]; then\n'
+            f'            cp "$cfg" "{copied_yaml}"\n'
+            "        fi\n"
+            "    fi\n"
+        ),
     )
-    ros2_bin.chmod(0o755)
     return bin_dir, args_log, copied_yaml
 
 
@@ -301,32 +322,12 @@ def _install_stub_start_tools(tmp_path):
     )
     sudo_bin.chmod(0o755)
 
-    docker_bin = bin_dir / "docker"
-    docker_bin.write_text(
-        "#!/usr/bin/env bash\n"
-        'if [[ "${1:-}" == "ps" ]]; then\n'
-        "    exit 0\n"
-        "fi\n"
-        f': > "{log_dir / "docker_argv.log"}"\n'
-        'for arg in "$@"; do\n'
-        f'    printf "%s\\n" "$arg" >> "{log_dir / "docker_argv.log"}"\n'
-        "done\n"
-        "exit 0\n",
-        encoding="utf-8",
+    _write_argv_logger_stub(
+        bin_dir / "docker",
+        log_dir / "docker_argv.log",
+        pre_hook='if [[ "${1:-}" == "ps" ]]; then\n    exit 0\nfi\n',
     )
-    docker_bin.chmod(0o755)
-
-    ssh_bin = bin_dir / "ssh"
-    ssh_bin.write_text(
-        "#!/usr/bin/env bash\n"
-        f': > "{log_dir / "ssh_argv.log"}"\n'
-        'for arg in "$@"; do\n'
-        f'    printf "%s\\n" "$arg" >> "{log_dir / "ssh_argv.log"}"\n'
-        "done\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    ssh_bin.chmod(0o755)
+    _write_argv_logger_stub(bin_dir / "ssh", log_dir / "ssh_argv.log")
 
     return bin_dir, log_dir, mscli_bin
 
@@ -396,15 +397,7 @@ def test_start_realsense_local_defaults(tmp_path):
     assert docker_env["REALSENSE_HOLE_FILLING_ENABLE"] == "true"
     assert docker_env["REALSENSE_DEPTH_VISUAL_PRESET"] == "high_density"
     assert docker_env["REALSENSE_LASER_POWER"] == "150"
-    for unset_key in (
-        "REALSENSE_HOLE_FILLING_MODE",
-        "REALSENSE_DEPTH_AUTO_EXPOSURE",
-        "REALSENSE_DEPTH_EXPOSURE",
-        "REALSENSE_DEPTH_GAIN",
-        "REALSENSE_COLOR_AUTO_EXPOSURE",
-        "REALSENSE_COLOR_EXPOSURE",
-        "REALSENSE_COLOR_GAIN",
-    ):
+    for unset_key in OPTIONAL_REALSENSE_ENV_VARS:
         assert unset_key not in docker_env
 
 
@@ -550,18 +543,31 @@ def test_docker_compose_exposes_realsense_depth_quality_env_vars():
         in env_str
     )
     assert "REALSENSE_LASER_POWER=${REALSENSE_LASER_POWER:-150}" in env_str
-    for optional_var in (
-        "REALSENSE_HOLE_FILLING_MODE",
-        "REALSENSE_DEPTH_AUTO_EXPOSURE",
-        "REALSENSE_DEPTH_EXPOSURE",
-        "REALSENSE_DEPTH_GAIN",
-        "REALSENSE_COLOR_AUTO_EXPOSURE",
-        "REALSENSE_COLOR_EXPOSURE",
-        "REALSENSE_COLOR_GAIN",
-    ):
+    for optional_var in OPTIONAL_REALSENSE_ENV_VARS:
         assert f"{optional_var}=${{{optional_var}:-}}" in env_str
 
 
 def test_build_and_export_deploys_realsense_config():
     content = open(BUILD_AND_EXPORT_SH, encoding="utf-8").read()
     assert "realsense_config.sh" in content
+
+
+def test_entrypoint_empty_preset_and_laser_power_omits_config_file(tmp_path):
+    res, argv, yaml_data = _run_entrypoint(
+        tmp_path,
+        extra_env={
+            "REALSENSE_DEPTH_VISUAL_PRESET": "",
+            "REALSENSE_LASER_POWER": "",
+        },
+    )
+    assert res.returncode == 0, res.stderr
+    launch_kv = _parse_launch_kv(argv)
+    assert "config_file" not in launch_kv
+    assert yaml_data is None
+
+
+def test_entrypoint_negative_laser_power_reports_range_error(tmp_path):
+    res, argv, _ = _run_entrypoint(tmp_path, cli_args=["--laser-power", "-30"])
+    assert res.returncode != 0
+    assert argv == []
+    assert "multiple of 30 in [0, 360]" in res.stderr

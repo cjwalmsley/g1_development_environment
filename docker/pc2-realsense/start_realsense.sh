@@ -32,8 +32,8 @@ else
     REALSENSE_DEPTH_PROFILE="${REALSENSE_DEPTH_PROFILE:-848x480x15}"
     REALSENSE_HOLE_FILLING_ENABLE="${REALSENSE_HOLE_FILLING_ENABLE:-true}"
     REALSENSE_HOLE_FILLING_MODE="${REALSENSE_HOLE_FILLING_MODE:-}"
-    REALSENSE_DEPTH_VISUAL_PRESET="${REALSENSE_DEPTH_VISUAL_PRESET:-high_density}"
-    REALSENSE_LASER_POWER="${REALSENSE_LASER_POWER:-150}"
+    REALSENSE_DEPTH_VISUAL_PRESET="${REALSENSE_DEPTH_VISUAL_PRESET-high_density}"
+    REALSENSE_LASER_POWER="${REALSENSE_LASER_POWER-150}"
     REALSENSE_DEPTH_AUTO_EXPOSURE="${REALSENSE_DEPTH_AUTO_EXPOSURE:-}"
     REALSENSE_DEPTH_EXPOSURE="${REALSENSE_DEPTH_EXPOSURE:-}"
     REALSENSE_DEPTH_GAIN="${REALSENSE_DEPTH_GAIN:-}"
@@ -61,6 +61,27 @@ OPTIONAL_REALSENSE_VARS=(
     REALSENSE_COLOR_EXPOSURE
     REALSENSE_COLOR_GAIN
 )
+
+# Emit active REALSENSE_* key/value pairs into a caller-supplied array.
+# Mode "shell" appends shell-escaped VAR=val; mode "docker" appends -e VAR=val.
+append_realsense_env_args() {
+    local mode="$1"
+    local -n out_arr="$2"
+    local var_name
+    local active_vars=("${CORE_REALSENSE_VARS[@]}")
+    for var_name in "${OPTIONAL_REALSENSE_VARS[@]}"; do
+        if [[ -n "${!var_name}" ]]; then
+            active_vars+=("${var_name}")
+        fi
+    done
+    for var_name in "${active_vars[@]}"; do
+        if [[ "${mode}" == "shell" ]]; then
+            out_arr+=("${var_name}=$(printf '%q' "${!var_name}")")
+        else
+            out_arr+=(-e "${var_name}=${!var_name}")
+        fi
+    done
+}
 
 MODE=""
 FOLLOW_LOGS=true
@@ -173,14 +194,7 @@ if [[ "${MODE}" == "remote" ]]; then
         "CONTAINER_NAME=$(printf '%q' "${CONTAINER_NAME}")"
         "IMAGE_TAG=$(printf '%q' "${IMAGE_TAG}")"
     )
-    for var_name in "${CORE_REALSENSE_VARS[@]}"; do
-        REMOTE_ENV+=("${var_name}=$(printf '%q' "${!var_name}")")
-    done
-    for var_name in "${OPTIONAL_REALSENSE_VARS[@]}"; do
-        if [[ -n "${!var_name}" ]]; then
-            REMOTE_ENV+=("${var_name}=$(printf '%q' "${!var_name}")")
-        fi
-    done
+    append_realsense_env_args "shell" REMOTE_ENV
     if [[ -n "${CYCLONEDDS_CONFIG_OVERRIDE}" ]]; then
         REMOTE_ENV+=("CYCLONEDDS_CONFIG=$(printf '%q' "${CYCLONEDDS_CONFIG_OVERRIDE}")")
     fi
@@ -225,14 +239,7 @@ else
 fi
 
 DOCKER_ENV_ARGS=()
-for var_name in "${CORE_REALSENSE_VARS[@]}"; do
-    DOCKER_ENV_ARGS+=(-e "${var_name}=${!var_name}")
-done
-for var_name in "${OPTIONAL_REALSENSE_VARS[@]}"; do
-    if [[ -n "${!var_name}" ]]; then
-        DOCKER_ENV_ARGS+=(-e "${var_name}=${!var_name}")
-    fi
-done
+append_realsense_env_args "docker" DOCKER_ENV_ARGS
 
 echo "3/4 Starting ${CONTAINER_NAME} (${IMAGE_TAG}, ${REALSENSE_COLOR_PROFILE} / ${REALSENSE_DEPTH_PROFILE}, preset=${REALSENSE_DEPTH_VISUAL_PRESET}, hole_filling=${REALSENSE_HOLE_FILLING_ENABLE}, laser=${REALSENSE_LASER_POWER}mW)..."
 docker run -d \
