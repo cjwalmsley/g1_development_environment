@@ -101,6 +101,9 @@ def test_primitive_and_silhouette_configs_validate():
 
     default_cfg = ItemReconstructionConfig()
     assert default_cfg.primitive_fit.shape == "freeform"
+    assert default_cfg.silhouette.suppress_cast_shadows is True
+    assert default_cfg.silhouette.shadow_min_lum_ratio == pytest.approx(0.20)
+    assert default_cfg.silhouette.shadow_max_chroma_deg == pytest.approx(10.0)
     default_cfg.primitive_fit.validate()
     default_cfg.silhouette.validate()
 
@@ -135,6 +138,13 @@ def test_primitive_and_silhouette_configs_validate():
         SilhouetteCompletionConfig(max_camera_rotation_diff_deg=-1.0),
         SilhouetteCompletionConfig(max_camera_rotation_diff_deg=181.0),
         SilhouetteCompletionConfig(max_camera_rotation_diff_deg=float("nan")),
+        SilhouetteCompletionConfig(shadow_min_lum_ratio=-0.1),
+        SilhouetteCompletionConfig(shadow_min_lum_ratio=1.0),
+        SilhouetteCompletionConfig(shadow_min_lum_ratio=1.2),
+        SilhouetteCompletionConfig(shadow_min_lum_ratio=float("nan")),
+        SilhouetteCompletionConfig(shadow_max_chroma_deg=-1.0),
+        SilhouetteCompletionConfig(shadow_max_chroma_deg=91.0),
+        SilhouetteCompletionConfig(shadow_max_chroma_deg=float("nan")),
     ):
         with pytest.raises(ValueError, match="silhouette"):
             bad_sil.validate()
@@ -529,6 +539,264 @@ def test_complete_item_silhouette_from_rgbd_dropout_collapse_and_tilted_belt(
     assert jitter_res.summary.used is True
 
 
+def test_complete_item_silhouette_suppresses_cast_shadow_on_belt(tmp_path: Path):
+    """Belt-level neutral cast shadows are excluded without dropping item pixels."""
+    from g1_scene_reconstructor.belt_plane import (
+        BeltPlane,
+        compute_belt_leveling_transform,
+    )
+    from g1_scene_reconstructor.fusion import fuse_sensors
+    from g1_scene_reconstructor.geometry import transform_points
+    from g1_scene_reconstructor.io import load_raw_capture
+    from g1_scene_reconstructor.item_segmentation import (
+        _crop_and_rank_clusters,
+        _filter_points_in_belt_xy,
+    )
+    from g1_scene_reconstructor.kinematics import compute_g1_link_transforms
+    from g1_scene_reconstructor.silhouette_completion import (
+        complete_item_silhouette_from_rgbd,
+    )
+    from g1_scene_reconstructor.types import (
+        ItemReconstructionConfig,
+        SilhouetteCompletionConfig,
+        SilhouetteRgbdContext,
+    )
+    from tests.fixtures import (
+        SyntheticBeltSpec,
+        create_synthetic_item_raw_capture,
+        create_synthetic_raw_capture,
+    )
+
+    belt_rot = Rotation.from_euler("z", 78.0, degrees=True).as_matrix()
+    belt = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.20,
+        width=0.45,
+        top_z=0.82,
+        rotation=belt_rot,
+    ).to_conveyor_belt_box()
+
+    empty_dir, gt = create_synthetic_raw_capture(
+        tmp_path / "empty_belt_grey",
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        belt_rgb=(105, 109, 109),
+        dense_belt_rgbd=True,
+    )
+    empty_cap = load_raw_capture(empty_dir)
+
+    item_rgb = (245, 220, 40)
+    item_dir, _ = create_synthetic_item_raw_capture(
+        tmp_path / "item_with_shadow",
+        item_name="sponge_shadow",
+        item_size_xyz=(0.10, 0.10, 0.045),
+        item_offset_belt_xy=(-0.05, -0.01),
+        item_rgb=item_rgb,
+        item_shape="cylinder",
+        item_depth_dropout_mode="interior_dropout",
+        cast_shadow_offset_belt_xy=(-0.05, 0.045),
+        cast_shadow_size_xy=(0.09, 0.08),
+        cast_shadow_rgb=(55, 56, 51),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        belt_rgb=(105, 109, 109),
+        dense_belt_rgbd=True,
+    )
+    item_cap = load_raw_capture(item_dir)
+
+    cfg = ItemReconstructionConfig()
+    link_tfs = compute_g1_link_transforms(item_cap.positions_by_name)
+    fused = fuse_sensors(
+        item_cap,
+        link_tfs,
+        self_filter_config=cfg.self_filter,
+        fusion_config=cfg.fusion,
+    )
+    pts_world = transform_points(
+        fused.fused_points_pelvis, gt.T_world_pelvis, dtype=np.float64
+    )
+    belt_xy_pts, belt_xy_cols = _filter_points_in_belt_xy(
+        pts_world, fused.fused_colors, belt, cfg
+    )
+    _, ranked, _ = _crop_and_rank_clusters(
+        belt_xy_pts, belt_xy_cols, BeltPlane.global_flat(), cfg
+    )
+    cluster_bt, cluster_cols = ranked[0]
+    leveling = compute_belt_leveling_transform(cluster_bt, BeltPlane.global_flat())
+    leveled_pts = leveling.to_leveled(cluster_bt)
+    rgbd_ctx = SilhouetteRgbdContext(
+        item_capture=item_cap,
+        empty_belt_capture=empty_cap,
+        T_world_pelvis=gt.T_world_pelvis,
+        rgbd_icp_transform=fused.icp_transform if fused.icp_applied else None,
+    )
+
+    unsuppressed = complete_item_silhouette_from_rgbd(
+        rgbd_ctx,
+        conveyor_belt=belt,
+        leveling=leveling,
+        leveled_cluster_pts=leveled_pts,
+        cluster_cols=cluster_cols,
+        voxel_size_m=cfg.voxel_size_m,
+        belt_xy_margin_m=cfg.belt_xy_margin_m,
+        max_height_above_belt_m=cfg.max_height_above_belt_m,
+        config=SilhouetteCompletionConfig(suppress_cast_shadows=False),
+    )
+    assert float(np.ptp(unsuppressed.completed_pts_leveled[:, 1])) > 0.125
+
+    res = complete_item_silhouette_from_rgbd(
+        rgbd_ctx,
+        conveyor_belt=belt,
+        leveling=leveling,
+        leveled_cluster_pts=leveled_pts,
+        cluster_cols=cluster_cols,
+        voxel_size_m=cfg.voxel_size_m,
+        belt_xy_margin_m=cfg.belt_xy_margin_m,
+        max_height_above_belt_m=cfg.max_height_above_belt_m,
+        config=cfg.silhouette,
+    )
+    assert res.summary.used is True
+    assert res.summary.completed_column_count > 100
+    comp_spans = np.ptp(res.completed_pts_leveled[:, :2], axis=0)
+    assert comp_spans[0] == pytest.approx(0.10, abs=0.015)
+    assert comp_spans[1] == pytest.approx(0.10, abs=0.015)
+    comp_center = np.mean(res.completed_pts_leveled[:, :2], axis=0)
+    assert np.linalg.norm(comp_center - np.array([-0.05, -0.01])) < 0.015
+    assert np.allclose(
+        np.mean(res.completed_cols, axis=0),
+        np.array(item_rgb, dtype=np.float64) / 255.0,
+        atol=0.12,
+    )
+
+
+def test_complete_item_silhouette_preserves_dark_raised_and_depth_dropped_item(
+    tmp_path: Path,
+):
+    """Shadow-colored dark objects still complete via depth_fg and dropout NaNs."""
+    from g1_scene_reconstructor.belt_plane import (
+        BeltPlane,
+        compute_belt_leveling_transform,
+    )
+    from g1_scene_reconstructor.fusion import fuse_sensors
+    from g1_scene_reconstructor.geometry import transform_points
+    from g1_scene_reconstructor.io import load_raw_capture
+    from g1_scene_reconstructor.item_segmentation import (
+        _crop_and_rank_clusters,
+        _filter_points_in_belt_xy,
+    )
+    from g1_scene_reconstructor.kinematics import compute_g1_link_transforms
+    from g1_scene_reconstructor.silhouette_completion import (
+        complete_item_silhouette_from_rgbd,
+    )
+    from g1_scene_reconstructor.types import (
+        ItemReconstructionConfig,
+        SilhouetteRgbdContext,
+    )
+    from tests.fixtures import (
+        SyntheticBeltSpec,
+        create_synthetic_item_raw_capture,
+        create_synthetic_raw_capture,
+    )
+
+    belt_rot = Rotation.from_euler("z", 78.0, degrees=True).as_matrix()
+    belt = SyntheticBeltSpec(
+        center_world=np.array([0.65, 0.05, 0.82], dtype=np.float64),
+        length=1.20,
+        width=0.45,
+        top_z=0.82,
+        rotation=belt_rot,
+    ).to_conveyor_belt_box()
+
+    empty_dir, gt = create_synthetic_raw_capture(
+        tmp_path / "empty_belt_grey",
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        belt_rgb=(105, 109, 109),
+        dense_belt_rgbd=True,
+    )
+    empty_cap = load_raw_capture(empty_dir)
+
+    item_dir, _ = create_synthetic_item_raw_capture(
+        tmp_path / "dark_raised_item",
+        item_name="dark_puck",
+        item_size_xyz=(0.10, 0.10, 0.045),
+        item_offset_belt_xy=(-0.05, -0.01),
+        item_rgb=(55, 56, 51),
+        item_shape="cylinder",
+        item_depth_dropout_mode="interior_dropout",
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        belt_rgb=(105, 109, 109),
+        dense_belt_rgbd=True,
+    )
+    item_cap = load_raw_capture(item_dir)
+
+    cfg = ItemReconstructionConfig()
+    link_tfs = compute_g1_link_transforms(item_cap.positions_by_name)
+    fused = fuse_sensors(
+        item_cap,
+        link_tfs,
+        self_filter_config=cfg.self_filter,
+        fusion_config=cfg.fusion,
+    )
+    pts_world = transform_points(
+        fused.fused_points_pelvis, gt.T_world_pelvis, dtype=np.float64
+    )
+    belt_xy_pts, belt_xy_cols = _filter_points_in_belt_xy(
+        pts_world, fused.fused_colors, belt, cfg
+    )
+    _, ranked, _ = _crop_and_rank_clusters(
+        belt_xy_pts, belt_xy_cols, BeltPlane.global_flat(), cfg
+    )
+    cluster_bt, cluster_cols = ranked[0]
+    leveling = compute_belt_leveling_transform(cluster_bt, BeltPlane.global_flat())
+    leveled_pts = leveling.to_leveled(cluster_bt)
+
+    res = complete_item_silhouette_from_rgbd(
+        SilhouetteRgbdContext(
+            item_capture=item_cap,
+            empty_belt_capture=empty_cap,
+            T_world_pelvis=gt.T_world_pelvis,
+            rgbd_icp_transform=fused.icp_transform if fused.icp_applied else None,
+        ),
+        conveyor_belt=belt,
+        leveling=leveling,
+        leveled_cluster_pts=leveled_pts,
+        cluster_cols=cluster_cols,
+        voxel_size_m=cfg.voxel_size_m,
+        belt_xy_margin_m=cfg.belt_xy_margin_m,
+        max_height_above_belt_m=cfg.max_height_above_belt_m,
+        config=cfg.silhouette,
+    )
+    assert res.summary.used is True
+    assert res.summary.completed_column_count > 100
+    comp_spans = np.ptp(res.completed_pts_leveled[:, :2], axis=0)
+    assert comp_spans[0] == pytest.approx(0.10, abs=0.015)
+    assert comp_spans[1] == pytest.approx(0.10, abs=0.015)
+    comp_center = np.mean(res.completed_pts_leveled[:, :2], axis=0)
+    assert np.linalg.norm(comp_center - np.array([-0.05, -0.01])) < 0.015
+
+
 def test_primitive_fit_unbiased_height_and_color_with_vertical_column_stacks():
     """Tall stacked completion columns must not bias primitive height or RGB."""
     from g1_scene_reconstructor.primitive_fit import fit_item_primitive
@@ -860,3 +1128,102 @@ def test_reconstruct_item_cli_completion_primitives_composition_and_exports(
         assert np.all(np.isfinite(data.qpos))
         assert abs(float(data.xpos[cyl_bid][2]) - cyl_z0) < 0.005
         assert abs(float(data.xpos[box_bid][2]) - box_z0) < 0.005
+
+
+def test_reconstruct_item_with_cast_shadow_preserves_freeform_and_cylinder_geometry(
+    tmp_path: Path,
+):
+    """reconstruct_item suppresses cast shadows in freeform and cylinder modes."""
+    from g1_scene_reconstructor import (
+        ItemReconstructionConfig,
+        PrimitiveFitConfig,
+        reconstruct_item,
+    )
+    from g1_scene_reconstructor.pipeline import reconstruct_scene
+    from g1_scene_reconstructor.types import ReconstructionConfig
+    from tests.fixtures import (
+        create_synthetic_item_raw_capture,
+        create_synthetic_raw_capture,
+    )
+
+    empty_dir, _ = create_synthetic_raw_capture(
+        tmp_path / "empty_belt_grey",
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        belt_rgb=(105, 109, 109),
+        dense_belt_rgbd=True,
+        include_self_returns=True,
+        include_obstacles=True,
+        volumetric_obstacles=True,
+    )
+    scene_dir = tmp_path / "scene_shadow"
+    reconstruct_scene(
+        empty_dir,
+        scene_dir,
+        ReconstructionConfig(),
+        scene_name="shadow_cell",
+    )
+
+    item_rgb = (245, 220, 40)
+    cyl_size = (0.10, 0.10, 0.045)
+    item_dir, item_gt = create_synthetic_item_raw_capture(
+        tmp_path / "item_with_shadow",
+        item_name="sponge_shadow",
+        item_size_xyz=cyl_size,
+        item_offset_belt_xy=(-0.05, -0.01),
+        item_rgb=item_rgb,
+        item_shape="cylinder",
+        item_depth_dropout_mode="interior_dropout",
+        cast_shadow_offset_belt_xy=(-0.05, 0.045),
+        cast_shadow_size_xy=(0.09, 0.08),
+        cast_shadow_rgb=(55, 56, 51),
+        pelvis_pitch_deg=2.0,
+        pelvis_roll_deg=-1.5,
+        belt_center_xy=(0.65, 0.05),
+        belt_top_z=0.82,
+        belt_length=1.20,
+        belt_width=0.45,
+        belt_yaw_deg=78.0,
+        belt_rgb=(105, 109, 109),
+        dense_belt_rgbd=True,
+    )
+    expected_rgb = np.array(item_rgb, dtype=np.float64) / 255.0
+
+    free_res = reconstruct_item(
+        item_dir,
+        scene_dir,
+        item_name="sponge_shadow_freeform",
+        config=ItemReconstructionConfig(
+            primitive_fit=PrimitiveFitConfig(shape="freeform")
+        ),
+        empty_belt_capture_dir=empty_dir,
+    )
+    assert free_res.silhouette_completion.used is True
+    assert np.allclose(free_res.entry.size_xyz, cyl_size, atol=0.015)
+    assert np.allclose(free_res.entry.color_rgba[:3], expected_rgb, atol=0.12)
+
+    cyl_res = reconstruct_item(
+        item_dir,
+        scene_dir,
+        item_name="sponge_shadow_cyl",
+        config=ItemReconstructionConfig(
+            primitive_fit=PrimitiveFitConfig(shape="cylinder")
+        ),
+        empty_belt_capture_dir=empty_dir,
+    )
+    assert cyl_res.silhouette_completion.used is True
+    assert cyl_res.primitive_fit.shape == "cylinder"
+    assert np.allclose(cyl_res.entry.size_xyz[:2], cyl_size[:2], atol=0.012)
+    assert (
+        np.linalg.norm(
+            np.asarray(cyl_res.entry.resting_pose.position[:2], dtype=np.float64)
+            - item_gt.item_center_world[:2]
+        )
+        < 0.012
+    )
+    assert np.allclose(cyl_res.entry.color_rgba[:3], expected_rgb, atol=0.12)

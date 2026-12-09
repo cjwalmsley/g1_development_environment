@@ -390,6 +390,9 @@ def _build_synthetic_raw_capture(
     item_yaw_deg: float = 0.0,
     item_depth_dropout_mode: Optional[str] = None,
     extra_belt_rgb_patch: bool = False,
+    cast_shadow_offset_belt_xy: Optional[Tuple[float, float]] = None,
+    cast_shadow_size_xy: Tuple[float, float] = (0.09, 0.08),
+    cast_shadow_rgb: Optional[Tuple[int, int, int]] = None,
     include_stray_noise: bool = False,
     pelvis_pitch_deg: float = 2.5,
     pelvis_roll_deg: float = -1.5,
@@ -402,6 +405,7 @@ def _build_synthetic_raw_capture(
     belt_tilt_pitch_deg: float = 0.0,
     belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    dense_belt_rgbd: bool = False,
     rgbd_perturbation_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     include_self_returns: bool = True,
@@ -683,8 +687,9 @@ def _build_synthetic_raw_capture(
     depth_m = np.zeros((height, width), dtype=np.float32)
 
     # Dense belt grid + side rails for crisp RGB-D back-projection & ICP coverage.
-    bx_d = np.linspace(-belt_length / 2.0, belt_length / 2.0, 90)
-    by_d = np.linspace(-belt_width / 2.0, belt_width / 2.0, 45)
+    nx_belt_d, ny_belt_d = (300, 115) if dense_belt_rgbd else (90, 45)
+    bx_d = np.linspace(-belt_length / 2.0, belt_length / 2.0, nx_belt_d)
+    by_d = np.linspace(-belt_width / 2.0, belt_width / 2.0, ny_belt_d)
     bxx_d, byy_d = np.meshgrid(bx_d, by_d)
     belt_dense_local = np.column_stack(
         [bxx_d.ravel(), byy_d.ravel(), np.zeros(bxx_d.size)]
@@ -727,6 +732,35 @@ def _build_synthetic_raw_capture(
         rgbd_world_parts.append(patch_world)
         rgbd_color_parts.append(
             np.tile(np.array([220, 40, 200], dtype=np.uint8), (len(patch_world), 1))
+        )
+
+    if cast_shadow_offset_belt_xy is not None:
+        sx_sh, sy_sh = cast_shadow_size_xy
+        nx_sh = max(8, int(math.ceil(float(sx_sh) / 0.003)) + 1)
+        ny_sh = max(8, int(math.ceil(float(sy_sh) / 0.003)) + 1)
+        sh_x = np.linspace(
+            float(cast_shadow_offset_belt_xy[0]) - 0.5 * float(sx_sh),
+            float(cast_shadow_offset_belt_xy[0]) + 0.5 * float(sx_sh),
+            nx_sh,
+        )
+        sh_y = np.linspace(
+            float(cast_shadow_offset_belt_xy[1]) - 0.5 * float(sy_sh),
+            float(cast_shadow_offset_belt_xy[1]) + 0.5 * float(sy_sh),
+            ny_sh,
+        )
+        sxx, syy = np.meshgrid(sh_x, sh_y)
+        shadow_local = np.column_stack(
+            [sxx.ravel(), syy.ravel(), np.full(sxx.size, 0.001)]
+        )
+        shadow_world = (shadow_local @ r_belt.T + belt_center_world).astype(np.float64)
+        shadow_rgb = (
+            cast_shadow_rgb
+            if cast_shadow_rgb is not None
+            else tuple(int(round(0.5 * c)) for c in belt_rgb)
+        )
+        rgbd_world_parts.append(shadow_world)
+        rgbd_color_parts.append(
+            np.tile(np.array(shadow_rgb, dtype=np.uint8), (len(shadow_world), 1))
         )
 
     dropped_dense_world: Optional[np.ndarray] = None
@@ -934,6 +968,7 @@ def create_synthetic_raw_capture(
     belt_tilt_pitch_deg: float = 0.0,
     belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    dense_belt_rgbd: bool = False,
     rgbd_perturbation_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     rgbd_perturbation_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     include_self_returns: bool = True,
@@ -957,6 +992,7 @@ def create_synthetic_raw_capture(
         belt_tilt_pitch_deg=belt_tilt_pitch_deg,
         belt_tilt_roll_deg=belt_tilt_roll_deg,
         belt_rgb=belt_rgb,
+        dense_belt_rgbd=dense_belt_rgbd,
         rgbd_perturbation_xyz=rgbd_perturbation_xyz,
         rgbd_perturbation_rpy_deg=rgbd_perturbation_rpy_deg,
         include_self_returns=include_self_returns,
@@ -980,6 +1016,9 @@ def create_synthetic_item_raw_capture(
     item_yaw_deg: float = 0.0,
     item_depth_dropout_mode: Optional[str] = None,
     extra_belt_rgb_patch: bool = False,
+    cast_shadow_offset_belt_xy: Optional[Tuple[float, float]] = None,
+    cast_shadow_size_xy: Tuple[float, float] = (0.09, 0.08),
+    cast_shadow_rgb: Optional[Tuple[int, int, int]] = None,
     include_stray_noise: bool = True,
     empty_item: bool = False,
     pelvis_pitch_deg: float = 2.5,
@@ -993,6 +1032,7 @@ def create_synthetic_item_raw_capture(
     belt_tilt_pitch_deg: float = 0.0,
     belt_tilt_roll_deg: float = 0.0,
     belt_rgb: Tuple[int, int, int] = (30, 140, 220),
+    dense_belt_rgbd: bool = False,
     include_self_returns: bool = True,
     include_obstacles: bool = True,
     volumetric_obstacles: bool = True,
@@ -1012,6 +1052,9 @@ def create_synthetic_item_raw_capture(
         item_yaw_deg=item_yaw_deg,
         item_depth_dropout_mode=item_depth_dropout_mode,
         extra_belt_rgb_patch=extra_belt_rgb_patch,
+        cast_shadow_offset_belt_xy=cast_shadow_offset_belt_xy,
+        cast_shadow_size_xy=cast_shadow_size_xy,
+        cast_shadow_rgb=cast_shadow_rgb,
         include_stray_noise=include_stray_noise,
         pelvis_pitch_deg=pelvis_pitch_deg,
         pelvis_roll_deg=pelvis_roll_deg,
@@ -1024,6 +1067,7 @@ def create_synthetic_item_raw_capture(
         belt_tilt_pitch_deg=belt_tilt_pitch_deg,
         belt_tilt_roll_deg=belt_tilt_roll_deg,
         belt_rgb=belt_rgb,
+        dense_belt_rgbd=dense_belt_rgbd,
         include_self_returns=include_self_returns,
         include_obstacles=include_obstacles,
         volumetric_obstacles=volumetric_obstacles,

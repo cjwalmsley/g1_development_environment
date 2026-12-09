@@ -22,6 +22,8 @@ from g1_scene_reconstructor.types import (
     SilhouetteRgbdContext,
 )
 
+_LUMA_WEIGHTS = np.array([0.299, 0.587, 0.114], dtype=np.float64)
+
 
 @dataclass
 class SilhouetteCompletionResult:
@@ -294,6 +296,39 @@ def _compute_belt_slab_roi_mask(
     return roi_mask
 
 
+def _detect_cast_shadow_mask(
+    item_rgb: np.ndarray,
+    empty_rgb: np.ndarray,
+    item_depth: np.ndarray,
+    empty_depth: np.ndarray,
+    cfg: SilhouetteCompletionConfig,
+) -> np.ndarray:
+    """Detect belt-level pixels exhibiting neutral multiplicative darkening."""
+    item_lum = np.tensordot(item_rgb, _LUMA_WEIGHTS, axes=([-1], [0]))
+    empty_lum = np.tensordot(empty_rgb, _LUMA_WEIGHTS, axes=([-1], [0]))
+    lum_ratio = item_lum / np.maximum(empty_lum, 1e-6)
+
+    item_norm = np.linalg.norm(item_rgb, axis=-1)
+    empty_norm = np.linalg.norm(empty_rgb, axis=-1)
+    denom = np.maximum(item_norm * empty_norm, 1e-6)
+    cos_angle = np.clip(np.sum(item_rgb * empty_rgb, axis=-1) / denom, -1.0, 1.0)
+    chroma_deg = np.degrees(np.arccos(cos_angle))
+
+    at_belt_depth = (
+        np.isfinite(item_depth)
+        & np.isfinite(empty_depth)
+        & ((empty_depth - item_depth) < float(cfg.depth_diff_threshold_m))
+    )
+    return np.asarray(
+        at_belt_depth
+        & (empty_lum > 10.0)
+        & (lum_ratio >= float(cfg.shadow_min_lum_ratio))
+        & (lum_ratio < 1.0)
+        & (chroma_deg <= float(cfg.shadow_max_chroma_deg)),
+        dtype=bool,
+    )
+
+
 def _clean_foreground_mask(fg_mask: np.ndarray, morph_kernel_px: int) -> np.ndarray:
     """Clean RGB-D foreground silhouette mask with open, close, and hole filling."""
     k = int(morph_kernel_px)
@@ -492,6 +527,10 @@ def complete_item_silhouette_from_rgbd(
         & np.isfinite(empty_depth)
         & ((empty_depth - item_depth) >= float(cfg.depth_diff_threshold_m))
     )
+    if cfg.suppress_cast_shadows:
+        rgb_fg = rgb_fg & ~_detect_cast_shadow_mask(
+            item_rgb, empty_rgb, item_depth, empty_depth, cfg
+        )
     raw_fg = in_belt_roi & (rgb_fg | depth_fg)
     fg_mask = _clean_foreground_mask(raw_fg, int(cfg.morph_kernel_px))
 

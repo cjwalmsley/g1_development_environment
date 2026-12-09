@@ -905,6 +905,9 @@ class SilhouetteCompletionConfig:
     footprint_grid_step_m: float = 0.0
     max_camera_translation_diff_m: float = 0.02
     max_camera_rotation_diff_deg: float = 2.0
+    suppress_cast_shadows: bool = True
+    shadow_min_lum_ratio: float = 0.20
+    shadow_max_chroma_deg: float = 10.0
 
     def validate(self) -> None:
         """Validate RGB-D silhouette completion thresholds and bounds."""
@@ -955,6 +958,18 @@ class SilhouetteCompletionConfig:
             raise ValueError(
                 "silhouette.max_camera_rotation_diff_deg must be finite in "
                 f"[0, 180], got {self.max_camera_rotation_diff_deg}"
+            )
+        min_lr = float(self.shadow_min_lum_ratio)
+        if not math.isfinite(min_lr) or min_lr < 0.0 or min_lr >= 1.0:
+            raise ValueError(
+                "silhouette.shadow_min_lum_ratio must be finite in [0.0, 1.0), "
+                f"got {self.shadow_min_lum_ratio}"
+            )
+        max_chroma = float(self.shadow_max_chroma_deg)
+        if not math.isfinite(max_chroma) or max_chroma < 0.0 or max_chroma > 90.0:
+            raise ValueError(
+                "silhouette.shadow_max_chroma_deg must be finite in [0.0, 90.0], "
+                f"got {self.shadow_max_chroma_deg}"
             )
 
 
