@@ -7,10 +7,12 @@ Standalone, lightweight ROS 2 Humble container for running the Intel RealSense D
 - Base image: `ros:humble-ros-base` (`linux/arm64`)
 - Middleware: `ros-humble-rmw-cyclonedds-cpp` (CycloneDDS 0.10.5, wire-compatible with G1's 0.10.2 and `g1-dev-linux`)
 - Camera stack: `ros-humble-realsense2-camera`, `ros-humble-realsense2-description`, `ros-humble-image-transport-plugins`
-- Default configuration:
+- Default tabletop-friendly configuration:
   - Camera namespace/name: `/camera/d435` (frame `d435_link`, matching `g1_29dof_with_hand_rev_1_0.urdf`)
   - Color + aligned depth enabled (`848x480x15`)
-  - `spatial_filter` and `temporal_filter` enabled
+  - Post-processing filters: `spatial_filter`, `temporal_filter`, and `hole_filling_filter` enabled
+  - Depth visual preset: `high_density` (`depth_module.visual_preset: 4`)
+  - IR projector laser power: `150` mW (`depth_module.laser_power: 150.0`)
   - Pointcloud, IMU (`gyro`/`accel`), and IR streams disabled
 
 ## 1. Build (`linux/arm64`) & Deploy to PC2
@@ -29,6 +31,8 @@ Or build and export a `.tar.gz` archive on any Docker host (including macOS or o
 ```bash
 ./docker/pc2-realsense/build_and_export.sh
 ```
+
+If copying manually after exporting, transfer `docker-compose.yml`, `cyclonedds_pc2.xml`, `realsense_config.sh`, and `start_realsense.sh` to `~/g1_pc2_realsense/` on PC2 (the script prints the exact `scp` command).
 
 ## Quick Start (Single Command)
 
@@ -53,9 +57,68 @@ Useful options and overrides:
 
 # Override resolution/FPS:
 REALSENSE_COLOR_PROFILE=640x480x15 REALSENSE_DEPTH_PROFILE=640x480x15 ./docker/pc2-realsense/start_realsense.sh
+
+# Override depth preset, laser power, hole filling, or manual exposure via CLI flags:
+./docker/pc2-realsense/start_realsense.sh \
+  --visual-preset medium_density \
+  --laser-power 90 \
+  --depth-exposure 5000 \
+  --color-exposure 120
+
+# Disable hole-filling filter if you want raw unfiltered depth dropouts:
+./docker/pc2-realsense/start_realsense.sh --no-hole-filling
 ```
 
-The sections below document the manual step-by-step commands for reference.
+You can also inspect the resolved `ros2 launch` command and generated parameter YAML without starting a camera using `--dry-run` on the entrypoint:
+
+```bash
+./docker/pc2-realsense/entrypoint.sh --dry-run --visual-preset medium_density --laser-power 90
+```
+
+The sections below document the depth quality controls and manual step-by-step commands for reference.
+
+## Depth Quality, Presets & Exposure Controls
+
+Both `start_realsense.sh` and the container entrypoint (`entrypoint.sh`) accept environment variables and CLI flags (CLI flags take precedence over environment variables).
+
+### Parameter Reference
+
+| Environment Variable | CLI Flag | Default | Valid Values | ROS 2 Parameter Mapping |
+| --- | --- | --- | --- | --- |
+| `REALSENSE_HOLE_FILLING_ENABLE` | `--hole-filling <bool>` / `--no-hole-filling` | `true` | `true`/`false` (`1`/`0`) | `hole_filling_filter.enable` (`rs_launch.py` arg) |
+| `REALSENSE_HOLE_FILLING_MODE` | `--hole-filling-mode <mode>` | *(driver default)* | `0` (`fill_from_left`), `1` (`farest_from_around`), `2` (`nearest_from_around`) | `hole_filling_filter.holes_fill` (YAML `int`) |
+| `REALSENSE_DEPTH_VISUAL_PRESET` | `--visual-preset <preset>` | `high_density` (`4`) | `0` (`custom`), `1` (`default`), `2` (`hand`), `3` (`high_accuracy`), `4` (`high_density`), `5` (`medium_density`), `6` (`remove_ir_pattern`) | `depth_module.visual_preset` (YAML `int`) |
+| `REALSENSE_LASER_POWER` | `--laser-power <mW>` | `150` | `0`–`360` in steps of `30` (`0`, `30`, `60`, ..., `360`) | `depth_module.laser_power` (YAML `float`) |
+| `REALSENSE_DEPTH_AUTO_EXPOSURE` | `--depth-auto-exposure <bool>` | `true` *(auto `false` if manual exposure/gain set)* | `true`/`false` (`1`/`0`) | `depth_module.enable_auto_exposure` (`rs_launch.py` arg) |
+| `REALSENSE_DEPTH_EXPOSURE` | `--depth-exposure <us>` | *(unset)* | `1`–`166000` (microseconds) | `depth_module.exposure` (`rs_launch.py` arg) |
+| `REALSENSE_DEPTH_GAIN` | `--depth-gain <val>` | *(unset)* | `16`–`248` | `depth_module.gain` (`rs_launch.py` arg) |
+| `REALSENSE_COLOR_AUTO_EXPOSURE` | `--color-auto-exposure <bool>` | `true` *(auto `false` if manual exposure/gain set)* | `true`/`false` (`1`/`0`) | `rgb_camera.enable_auto_exposure` (`rs_launch.py` arg) |
+| `REALSENSE_COLOR_EXPOSURE` | `--color-exposure <100us>` | *(unset)* | `1`–`10000` (100 µs units, e.g. `120` = 12 ms) | `rgb_camera.exposure` (YAML `int`) |
+| `REALSENSE_COLOR_GAIN` | `--color-gain <val>` | *(unset)* | `0`–`128` | `rgb_camera.gain` (YAML `int`) |
+
+> **Note on auto-exposure:** When `REALSENSE_DEPTH_EXPOSURE` or `REALSENSE_DEPTH_GAIN` is set without `REALSENSE_DEPTH_AUTO_EXPOSURE`, `entrypoint.sh` automatically sets `depth_module.enable_auto_exposure:=false` so firmware does not overwrite the manual value (and does the same for `rgb_camera.*`). Explicitly setting `*_AUTO_EXPOSURE=true` alongside manual exposure/gain fails fast with an error.
+
+### Tabletop & Bright-Surface Tuning Guidance
+
+The container defaults (`high_density` preset + `hole_filling_filter` enabled + `150` mW laser power) prioritize dense depth fill on matte and low-texture tabletop/conveyor items. When bright, white, or glossy items still clip or drop out under overhead lighting:
+
+1. **Reduce IR projector laser power (`60`–`120` mW) to prevent IR saturation:**
+   At close tabletop range (0.4–1.0 m), full IR projector power can saturate white or specular surfaces and cause stereo matching dropouts. Lowering `--laser-power 90` (or `60`) preserves dot contrast without clipping; `--laser-power 0` relies purely on ambient texture.
+2. **Switch to `medium_density` if `high_density` smears silhouettes:**
+   `high_density` (`4`) maximizes fill on flat low-texture surfaces, while `medium_density` (`5`) or `high_accuracy` (`3`) tightens confidence thresholds around object edges if foreground/background bleeding appears.
+3. **Lock manual exposure and gain for consistent bright-object capture:**
+   Auto-exposure can blow out white items against a dark conveyor belt (or crush the dark belt against white items). Lock manual values (e.g. `--depth-exposure 5000 --depth-gain 16 --color-exposure 120 --color-gain 32`) after inspecting the scene under fixed lab lighting.
+4. **Keep `hole_filling_filter` enabled for sparse gaps (or tune `holes_fill`):**
+   `hole_filling_filter` closes small stereo occlusion/glare holes before host reconstruction. Set `--hole-filling-mode 2` (`nearest_from_around`) or `1` (`farest_from_around`) depending on whether edge gaps sit on foreground objects or background belt, or `--no-hole-filling` to inspect raw depth dropouts.
+5. **Tune live before locking startup overrides:**
+   From `g1_dev_linux`, test parameter changes on the running node and then copy the chosen values into `start_realsense.sh`:
+   ```bash
+   ros2 param set /camera/d435 depth_module.visual_preset 5
+   ros2 param set /camera/d435 depth_module.laser_power 90.0
+   ros2 param set /camera/d435 hole_filling_filter.enable true
+   ros2 param set /camera/d435 depth_module.enable_auto_exposure false
+   ros2 param set /camera/d435 depth_module.exposure 5000
+   ```
 
 ## 2. Stop `video_hub_pc4` on PC2 Before Starting
 
@@ -90,6 +153,9 @@ docker run -d \
   -e REALSENSE_CAMERA_NAMESPACE=camera \
   -e REALSENSE_COLOR_PROFILE=848x480x15 \
   -e REALSENSE_DEPTH_PROFILE=848x480x15 \
+  -e REALSENSE_HOLE_FILLING_ENABLE=true \
+  -e REALSENSE_DEPTH_VISUAL_PRESET=high_density \
+  -e REALSENSE_LASER_POWER=150 \
   -v /dev/bus/usb:/dev/bus/usb \
   -v "$HOME/g1_pc2_realsense/cyclonedds_pc2.xml:/etc/cyclonedds/cyclonedds_pc2.xml:ro" \
   g1-pc2-realsense:arm64
@@ -113,7 +179,7 @@ ros2 topic hz /camera/d435/aligned_depth_to_color/image_raw
 
 ## 4. Switching Resolution / FPS
 
-To switch profiles (for example, `640x480x15` for lighter CPU/network load, or `848x480x15` for higher D435i depth accuracy), remove the running container and re-run with updated `REALSENSE_COLOR_PROFILE` and `REALSENSE_DEPTH_PROFILE`:
+To switch profiles (for example, `640x480x15` for lighter CPU/network load, or `848x480x15` for higher D435i depth accuracy), remove the running container and re-run with updated `REALSENSE_COLOR_PROFILE` and `REALSENSE_DEPTH_PROFILE` (plus any depth preset/exposure overrides):
 
 ```bash
 docker rm -f g1_pc2_realsense
@@ -130,6 +196,9 @@ docker run -d \
   -e REALSENSE_CAMERA_NAMESPACE=camera \
   -e REALSENSE_COLOR_PROFILE=640x480x15 \
   -e REALSENSE_DEPTH_PROFILE=640x480x15 \
+  -e REALSENSE_HOLE_FILLING_ENABLE=true \
+  -e REALSENSE_DEPTH_VISUAL_PRESET=high_density \
+  -e REALSENSE_LASER_POWER=150 \
   -v /dev/bus/usb:/dev/bus/usb \
   -v "$HOME/g1_pc2_realsense/cyclonedds_pc2.xml:/etc/cyclonedds/cyclonedds_pc2.xml:ro" \
   g1-pc2-realsense:arm64

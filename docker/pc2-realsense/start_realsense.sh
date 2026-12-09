@@ -5,15 +5,62 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HAS_REALSENSE_CONFIG=false
+if [[ -f "${SCRIPT_DIR}/realsense_config.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/realsense_config.sh"
+    HAS_REALSENSE_CONFIG=true
+elif [[ -f "${HOME}/g1_pc2_realsense/realsense_config.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${HOME}/g1_pc2_realsense/realsense_config.sh"
+    HAS_REALSENSE_CONFIG=true
+fi
+
 TARGET="${G1_PC2_TARGET:-unitree@192.168.123.164}"
 CONTAINER_NAME="${CONTAINER_NAME:-g1_pc2_realsense}"
 IMAGE_TAG="${IMAGE_TAG:-g1-pc2-realsense:arm64}"
-REALSENSE_CAMERA_NAME="${REALSENSE_CAMERA_NAME:-d435}"
-REALSENSE_CAMERA_NAMESPACE="${REALSENSE_CAMERA_NAMESPACE:-camera}"
-REALSENSE_COLOR_PROFILE="${REALSENSE_COLOR_PROFILE:-848x480x15}"
-REALSENSE_DEPTH_PROFILE="${REALSENSE_DEPTH_PROFILE:-848x480x15}"
 CYCLONEDDS_CONFIG_OVERRIDE="${CYCLONEDDS_CONFIG:-}"
 MSCLI_BIN="${MSCLI_BIN:-/unitree/sbin/mscli}"
+
+if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
+    realsense_init_defaults
+else
+    REALSENSE_CAMERA_NAME="${REALSENSE_CAMERA_NAME:-d435}"
+    REALSENSE_CAMERA_NAMESPACE="${REALSENSE_CAMERA_NAMESPACE:-camera}"
+    REALSENSE_COLOR_PROFILE="${REALSENSE_COLOR_PROFILE:-848x480x15}"
+    REALSENSE_DEPTH_PROFILE="${REALSENSE_DEPTH_PROFILE:-848x480x15}"
+    REALSENSE_HOLE_FILLING_ENABLE="${REALSENSE_HOLE_FILLING_ENABLE:-true}"
+    REALSENSE_HOLE_FILLING_MODE="${REALSENSE_HOLE_FILLING_MODE:-}"
+    REALSENSE_DEPTH_VISUAL_PRESET="${REALSENSE_DEPTH_VISUAL_PRESET:-high_density}"
+    REALSENSE_LASER_POWER="${REALSENSE_LASER_POWER:-150}"
+    REALSENSE_DEPTH_AUTO_EXPOSURE="${REALSENSE_DEPTH_AUTO_EXPOSURE:-}"
+    REALSENSE_DEPTH_EXPOSURE="${REALSENSE_DEPTH_EXPOSURE:-}"
+    REALSENSE_DEPTH_GAIN="${REALSENSE_DEPTH_GAIN:-}"
+    REALSENSE_COLOR_AUTO_EXPOSURE="${REALSENSE_COLOR_AUTO_EXPOSURE:-}"
+    REALSENSE_COLOR_EXPOSURE="${REALSENSE_COLOR_EXPOSURE:-}"
+    REALSENSE_COLOR_GAIN="${REALSENSE_COLOR_GAIN:-}"
+fi
+
+CORE_REALSENSE_VARS=(
+    REALSENSE_CAMERA_NAME
+    REALSENSE_CAMERA_NAMESPACE
+    REALSENSE_COLOR_PROFILE
+    REALSENSE_DEPTH_PROFILE
+    REALSENSE_HOLE_FILLING_ENABLE
+    REALSENSE_DEPTH_VISUAL_PRESET
+    REALSENSE_LASER_POWER
+)
+
+OPTIONAL_REALSENSE_VARS=(
+    REALSENSE_HOLE_FILLING_MODE
+    REALSENSE_DEPTH_AUTO_EXPOSURE
+    REALSENSE_DEPTH_EXPOSURE
+    REALSENSE_DEPTH_GAIN
+    REALSENSE_COLOR_AUTO_EXPOSURE
+    REALSENSE_COLOR_EXPOSURE
+    REALSENSE_COLOR_GAIN
+)
 
 MODE=""
 FOLLOW_LOGS=true
@@ -27,24 +74,30 @@ Auto-detects local mode on PC2 (when ${MSCLI_BIN} is executable) or remote mode
 over SSH from a workstation.
 
 Options:
-  --local                 Run directly on this machine (PC2)
-  --remote [user@host]    Run on PC2 over ssh -t (default target: ${TARGET})
-  --target <user@host>    Force remote mode with the specified SSH target
-  --host <user@host>      Alias for --target
-  --no-logs               Start container without following docker logs
-  -h, --help              Show this help message and exit
+  --local                       Run directly on this machine (PC2)
+  --remote [user@host]          Run on PC2 over ssh -t (default target: ${TARGET})
+  --target <user@host>          Force remote mode with the specified SSH target
+  --host <user@host>            Alias for --target
+  --no-logs                     Start container without following docker logs
+  -h, --help                    Show this help message and exit
+EOF
+    if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
+        echo ""
+        echo "Camera & depth quality options:"
+        realsense_print_common_options
+    fi
+    cat <<EOF
 
 Environment overrides:
-  G1_PC2_TARGET               SSH target (default: unitree@192.168.123.164)
-  CONTAINER_NAME              Container name (default: g1_pc2_realsense)
-  IMAGE_TAG                   Docker image tag (default: g1-pc2-realsense:arm64)
-  REALSENSE_CAMERA_NAME       Camera name (default: d435)
-  REALSENSE_CAMERA_NAMESPACE  Camera namespace (default: camera)
-  REALSENSE_COLOR_PROFILE     RGB profile (default: 848x480x15)
-  REALSENSE_DEPTH_PROFILE     Depth profile (default: 848x480x15)
-  CYCLONEDDS_CONFIG           Path to cyclonedds_pc2.xml on PC2
-                              (default: \$HOME/g1_pc2_realsense/cyclonedds_pc2.xml)
+  G1_PC2_TARGET                  SSH target (default: unitree@192.168.123.164)
+  CONTAINER_NAME                 Container name (default: g1_pc2_realsense)
+  IMAGE_TAG                      Docker image tag (default: g1-pc2-realsense:arm64)
+  CYCLONEDDS_CONFIG              Path to cyclonedds_pc2.xml on PC2
+                                 (default: \$HOME/g1_pc2_realsense/cyclonedds_pc2.xml)
 EOF
+    if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
+        realsense_print_common_env
+    fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -80,12 +133,26 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
+            if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
+                rc=0
+                realsense_parse_common_flag "$1" "${2-}" || rc=$?
+                if [[ "${rc}" -eq 0 ]]; then
+                    shift "${REALSENSE_PARSED_SHIFT}"
+                    continue
+                elif [[ "${rc}" -eq 2 ]]; then
+                    exit 2
+                fi
+            fi
             echo "Error: unknown option: $1" >&2
             usage >&2
             exit 2
             ;;
     esac
 done
+
+if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
+    realsense_resolve_config || exit 2
+fi
 
 if [[ -z "${MODE}" ]]; then
     if [[ -x "${MSCLI_BIN}" ]]; then
@@ -105,11 +172,15 @@ if [[ "${MODE}" == "remote" ]]; then
     REMOTE_ENV=(
         "CONTAINER_NAME=$(printf '%q' "${CONTAINER_NAME}")"
         "IMAGE_TAG=$(printf '%q' "${IMAGE_TAG}")"
-        "REALSENSE_CAMERA_NAME=$(printf '%q' "${REALSENSE_CAMERA_NAME}")"
-        "REALSENSE_CAMERA_NAMESPACE=$(printf '%q' "${REALSENSE_CAMERA_NAMESPACE}")"
-        "REALSENSE_COLOR_PROFILE=$(printf '%q' "${REALSENSE_COLOR_PROFILE}")"
-        "REALSENSE_DEPTH_PROFILE=$(printf '%q' "${REALSENSE_DEPTH_PROFILE}")"
     )
+    for var_name in "${CORE_REALSENSE_VARS[@]}"; do
+        REMOTE_ENV+=("${var_name}=$(printf '%q' "${!var_name}")")
+    done
+    for var_name in "${OPTIONAL_REALSENSE_VARS[@]}"; do
+        if [[ -n "${!var_name}" ]]; then
+            REMOTE_ENV+=("${var_name}=$(printf '%q' "${!var_name}")")
+        fi
+    done
     if [[ -n "${CYCLONEDDS_CONFIG_OVERRIDE}" ]]; then
         REMOTE_ENV+=("CYCLONEDDS_CONFIG=$(printf '%q' "${CYCLONEDDS_CONFIG_OVERRIDE}")")
     fi
@@ -153,7 +224,17 @@ else
     echo "No existing container named ${CONTAINER_NAME} found."
 fi
 
-echo "3/4 Starting ${CONTAINER_NAME} (${IMAGE_TAG}, ${REALSENSE_COLOR_PROFILE} / ${REALSENSE_DEPTH_PROFILE})..."
+DOCKER_ENV_ARGS=()
+for var_name in "${CORE_REALSENSE_VARS[@]}"; do
+    DOCKER_ENV_ARGS+=(-e "${var_name}=${!var_name}")
+done
+for var_name in "${OPTIONAL_REALSENSE_VARS[@]}"; do
+    if [[ -n "${!var_name}" ]]; then
+        DOCKER_ENV_ARGS+=(-e "${var_name}=${!var_name}")
+    fi
+done
+
+echo "3/4 Starting ${CONTAINER_NAME} (${IMAGE_TAG}, ${REALSENSE_COLOR_PROFILE} / ${REALSENSE_DEPTH_PROFILE}, preset=${REALSENSE_DEPTH_VISUAL_PRESET}, hole_filling=${REALSENSE_HOLE_FILLING_ENABLE}, laser=${REALSENSE_LASER_POWER}mW)..."
 docker run -d \
     --name "${CONTAINER_NAME}" \
     --network host \
@@ -163,10 +244,7 @@ docker run -d \
     -e ROS_LOG_DIR=/tmp \
     -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
     -e CYCLONEDDS_URI=file:///etc/cyclonedds/cyclonedds_pc2.xml \
-    -e "REALSENSE_CAMERA_NAME=${REALSENSE_CAMERA_NAME}" \
-    -e "REALSENSE_CAMERA_NAMESPACE=${REALSENSE_CAMERA_NAMESPACE}" \
-    -e "REALSENSE_COLOR_PROFILE=${REALSENSE_COLOR_PROFILE}" \
-    -e "REALSENSE_DEPTH_PROFILE=${REALSENSE_DEPTH_PROFILE}" \
+    "${DOCKER_ENV_ARGS[@]}" \
     -v /dev/bus/usb:/dev/bus/usb \
     -v "${CYCLONEDDS_CONFIG}:/etc/cyclonedds/cyclonedds_pc2.xml:ro" \
     "${IMAGE_TAG}"
