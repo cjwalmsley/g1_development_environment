@@ -726,48 +726,44 @@ def _build_synthetic_raw_capture(
 
     rgbd_pts_world = np.concatenate(rgbd_world_parts, axis=0)
     rgbd_cols_arr = np.concatenate(rgbd_color_parts, axis=0)
-    pts_cam = _transform_points(rgbd_pts_world, t_cam_true_world).astype(np.float64)
-    in_front = pts_cam[:, 2] > 0.15
-    pts_cam = pts_cam[in_front]
-    rgbd_cols_arr = rgbd_cols_arr[in_front]
-    u = np.rint(fx_c * (pts_cam[:, 0] / pts_cam[:, 2]) + cx_c).astype(np.int64)
-    v = np.rint(fy_c * (pts_cam[:, 1] / pts_cam[:, 2]) + cy_c).astype(np.int64)
-    valid = (u >= 1) & (u < width - 1) & (v >= 1) & (v < height - 1)
-    for ui, vi, zi, col_i in zip(
-        u[valid], v[valid], pts_cam[valid, 2], rgbd_cols_arr[valid]
-    ):
-        for dv in (-1, 0, 1):
-            for du in (-1, 0, 1):
-                cur = depth_m[vi + dv, ui + du]
-                if cur == 0.0 or zi < cur:
-                    depth_m[vi + dv, ui + du] = float(zi)
-                    rgb_img[vi + dv, ui + du] = col_i
 
-    if dropped_dense_world is not None and len(dropped_dense_world) > 0:
-        dpts_cam = _transform_points(dropped_dense_world, t_cam_true_world).astype(
-            np.float64
-        )
-        d_in_front = dpts_cam[:, 2] > 0.15
-        dpts_cam = dpts_cam[d_in_front]
-        du_arr = np.rint(fx_c * (dpts_cam[:, 0] / dpts_cam[:, 2]) + cx_c).astype(
-            np.int64
-        )
-        dv_arr = np.rint(fy_c * (dpts_cam[:, 1] / dpts_cam[:, 2]) + cy_c).astype(
-            np.int64
-        )
-        d_valid = (
-            (du_arr >= 1) & (du_arr < width - 1) & (dv_arr >= 1) & (dv_arr < height - 1)
-        )
-        item_rgb_arr = np.array(item_rgb, dtype=np.uint8)
-        for ui, vi, zi in zip(du_arr[d_valid], dv_arr[d_valid], dpts_cam[d_valid, 2]):
+    def _splat_to_rgbd(
+        pts_world: np.ndarray,
+        cols_arr: Optional[np.ndarray],
+        *,
+        fixed_rgb: Optional[np.ndarray] = None,
+        clear_depth: bool = False,
+    ) -> None:
+        pts_cam = _transform_points(pts_world, t_cam_true_world).astype(np.float64)
+        in_front = pts_cam[:, 2] > 0.15
+        pts_cam = pts_cam[in_front]
+        u = np.rint(fx_c * (pts_cam[:, 0] / pts_cam[:, 2]) + cx_c).astype(np.int64)
+        v = np.rint(fy_c * (pts_cam[:, 1] / pts_cam[:, 2]) + cy_c).astype(np.int64)
+        valid = (u >= 1) & (u < width - 1) & (v >= 1) & (v < height - 1)
+        if cols_arr is not None:
+            cols_valid = cols_arr[in_front][valid]
+        else:
+            assert fixed_rgb is not None
+            cols_valid = np.tile(fixed_rgb, (int(np.sum(valid)), 1))
+        for ui, vi, zi, col_i in zip(u[valid], v[valid], pts_cam[valid, 2], cols_valid):
             for dv in (-1, 0, 1):
                 for du in (-1, 0, 1):
                     cur = depth_m[vi + dv, ui + du]
                     if cur == 0.0 or zi < cur:
-                        rgb_img[vi + dv, ui + du] = item_rgb_arr
-                        if item_depth_dropout_mode == "interior_dropout":
+                        rgb_img[vi + dv, ui + du] = col_i
+                        if clear_depth:
                             depth_m[vi + dv, ui + du] = 0.0
-                        # For "depth_collapse", leave underlying belt depth intact.
+                        elif fixed_rgb is None:
+                            depth_m[vi + dv, ui + du] = float(zi)
+
+    _splat_to_rgbd(rgbd_pts_world, rgbd_cols_arr)
+    if dropped_dense_world is not None and len(dropped_dense_world) > 0:
+        _splat_to_rgbd(
+            dropped_dense_world,
+            None,
+            fixed_rgb=np.array(item_rgb, dtype=np.uint8),
+            clear_depth=(item_depth_dropout_mode == "interior_dropout"),
+        )
 
     # Also inject a few self-returns very close to the camera (<0.25m or shoulder area).
     np.savez(

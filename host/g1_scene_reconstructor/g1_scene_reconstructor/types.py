@@ -815,6 +815,13 @@ def _validate_non_negative_finite(value: float, name: str) -> None:
         raise ValueError(f"{name} must be finite and non-negative, got {value}")
 
 
+def _validate_percentile(value: float, name: str) -> None:
+    """Validate that a percentile parameter is finite in (0, 100]."""
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0 or val > 100.0:
+        raise ValueError(f"{name} must be finite in (0, 100], got {value}")
+
+
 @dataclass(frozen=True)
 class LocalBeltPlaneConfig:
     """Parameters for robust local belt-plane fitting and fallback."""
@@ -908,12 +915,7 @@ class SilhouetteCompletionConfig:
                 "silhouette.min_silhouette_pixels must be >= 1, "
                 f"got {self.min_silhouette_pixels}"
             )
-        hp = float(self.height_percentile)
-        if not math.isfinite(hp) or hp <= 0.0 or hp > 100.0:
-            raise ValueError(
-                "silhouette.height_percentile must be finite in (0, 100], "
-                f"got {self.height_percentile}"
-            )
+        _validate_percentile(self.height_percentile, "silhouette.height_percentile")
         cr = float(self.collapse_ratio)
         if not math.isfinite(cr) or cr <= 0.0 or cr > 1.0:
             raise ValueError(
@@ -955,12 +957,7 @@ class PrimitiveFitConfig:
                 "primitive_fit.cylinder_sections must be >= 8, "
                 f"got {self.cylinder_sections}"
             )
-        hp = float(self.height_percentile)
-        if not math.isfinite(hp) or hp <= 0.0 or hp > 100.0:
-            raise ValueError(
-                "primitive_fit.height_percentile must be finite in (0, 100], "
-                f"got {self.height_percentile}"
-            )
+        _validate_percentile(self.height_percentile, "primitive_fit.height_percentile")
 
 
 @dataclass(frozen=True)
