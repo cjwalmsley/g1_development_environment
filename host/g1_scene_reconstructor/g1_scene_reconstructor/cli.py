@@ -21,6 +21,7 @@ from g1_scene_reconstructor.types import (
     ReconstructionConfig,
     RoiBounds,
     SelfFilterConfig,
+    parse_primitive_shape,
 )
 
 
@@ -340,7 +341,9 @@ def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
             enabled=not args.no_local_belt_plane,
             max_tilt_deg=float(args.local_plane_max_tilt),
         ),
-        primitive_fit=PrimitiveFitConfig(shape=str(args.shape_fit)),
+        primitive_fit=PrimitiveFitConfig(
+            shape=parse_primitive_shape(str(args.shape_fit))
+        ),
         default_mass_kg=float(args.mass),
     )
     result = reconstruct_item(

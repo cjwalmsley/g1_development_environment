@@ -10,7 +10,10 @@ from scipy.optimize import least_squares
 from scipy.spatial import ConvexHull, QhullError
 import trimesh
 
-from g1_scene_reconstructor.geometry import minimum_area_rect_2d
+from g1_scene_reconstructor.geometry import (
+    minimum_area_rect_2d,
+    summarize_xy_columns,
+)
 from g1_scene_reconstructor.obstacle_mesh import (
     build_convex_hull_trimesh,
     normalize_point_colors,
@@ -48,6 +51,16 @@ def _trimesh_to_colored_o3d_mesh(
     if not tm_check.is_watertight or abs(float(tm_check.volume)) <= 0.0:
         raise ValueError("Primitive visual mesh is not watertight")
     return mesh
+
+
+def _build_validated_primitive_hull(
+    mesh: trimesh.Trimesh, shape: str
+) -> trimesh.Trimesh:
+    """Build and validate a single watertight convex hull for a fitted primitive."""
+    hull = build_convex_hull_trimesh(np.asarray(mesh.vertices, dtype=np.float64))
+    if hull is None or not hull.is_watertight or not hull.is_convex:
+        raise ValueError(f"Failed to build convex collision hull for {shape}")
+    return hull
 
 
 def _fit_circle_to_hull(points_xy: np.ndarray) -> Tuple[float, float, float]:
@@ -115,7 +128,7 @@ def fit_item_primitive(
 ) -> FittedItemPrimitive:
     """Fit an analytic vertical cylinder or oriented box to leveled item points."""
     config.validate()
-    if config.shape not in ("cylinder", "box"):
+    if config.shape == "freeform":
         raise ValueError(
             "fit_item_primitive requires shape 'cylinder' or 'box', "
             f"got {config.shape!r}"
@@ -129,12 +142,14 @@ def fit_item_primitive(
     if not np.all(np.isfinite(pts)):
         raise ValueError("Primitive fitting points must be finite")
 
-    height_m = float(np.percentile(pts[:, 2], float(config.height_percentile)))
+    cols = normalize_point_colors(colors, len(pts))
+    col_max_z, col_mean_rgb = summarize_xy_columns(pts, cols)
+    assert col_mean_rgb is not None
+    height_m = float(np.percentile(col_max_z, float(config.height_percentile)))
     if not math.isfinite(height_m) or height_m <= 1e-4:
         raise ValueError(f"Estimated primitive height is degenerate: {height_m:.6f} m")
 
-    cols = normalize_point_colors(colors, len(pts))
-    mean_rgb = np.clip(np.mean(cols, axis=0), 0.0, 1.0)
+    mean_rgb = np.clip(np.mean(col_mean_rgb, axis=0), 0.0, 1.0)
 
     if config.shape == "cylinder":
         cx, cy, radius_m = _fit_circle_to_hull(pts[:, :2])
@@ -149,9 +164,7 @@ def fit_item_primitive(
             height=height_m,
             sections=min(int(config.cylinder_sections), 24),
         )
-        hull = build_convex_hull_trimesh(np.asarray(col_tm.vertices, dtype=np.float64))
-        if hull is None or not hull.is_watertight or not hull.is_convex:
-            raise ValueError("Failed to build convex collision hull for cylinder")
+        hull = _build_validated_primitive_hull(col_tm, "cylinder")
         size_xyz = (2.0 * radius_m, 2.0 * radius_m, height_m)
         return FittedItemPrimitive(
             visual_mesh=visual_mesh,
@@ -181,9 +194,7 @@ def fit_item_primitive(
     yaw_rad = math.atan2(float(major_xy[1]), float(major_xy[0]))
     box_tm = trimesh.creation.box(extents=(length_x, width_y, height_m))
     visual_mesh = _trimesh_to_colored_o3d_mesh(box_tm, mean_rgb)
-    hull = build_convex_hull_trimesh(np.asarray(box_tm.vertices, dtype=np.float64))
-    if hull is None or not hull.is_watertight or not hull.is_convex:
-        raise ValueError("Failed to build convex collision hull for box")
+    hull = _build_validated_primitive_hull(box_tm, "box")
 
     return FittedItemPrimitive(
         visual_mesh=visual_mesh,

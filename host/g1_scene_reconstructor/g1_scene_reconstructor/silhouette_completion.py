@@ -10,6 +10,7 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 
 from g1_scene_reconstructor.belt_plane import BeltLevelingTransform
+from g1_scene_reconstructor.geometry import summarize_xy_columns, transform_points
 from g1_scene_reconstructor.obstacle_mesh import normalize_point_colors
 from g1_scene_reconstructor.types import (
     CameraIntrinsics,
@@ -18,6 +19,7 @@ from g1_scene_reconstructor.types import (
     RgbdFrame,
     SilhouetteCompletionConfig,
     SilhouetteCompletionSummary,
+    SilhouetteRgbdContext,
 )
 
 
@@ -81,7 +83,7 @@ class _SilhouetteCameraContext:
         """Project leveled canonical belt_top points into pixel coordinates."""
         pts_bt = self.leveling.from_leveled(pts_leveled)
         pts_world = self.conveyor_belt.belt_top_to_world(pts_bt)
-        pts_cam = pts_world @ self.T_cam_world[:3, :3].T + self.T_cam_world[:3, 3]
+        pts_cam = transform_points(pts_world, self.T_cam_world, dtype=np.float64)
         z_cam = pts_cam[:, 2]
         positive = z_cam > 1e-4
         u = np.full((len(pts_cam),), -1, dtype=np.int64)
@@ -190,6 +192,78 @@ def _build_median_rgbd_composite(
         np.asarray(mid_frame.T_pelvis_camera, dtype=np.float64),
         intrinsics,
     )
+
+
+def _validate_empty_belt_alignment(
+    item_rgb_shape: Tuple[int, ...],
+    empty_rgb_shape: Tuple[int, ...],
+    item_intr: CameraIntrinsics,
+    empty_intr: CameraIntrinsics,
+    item_t_pelvis_cam: np.ndarray,
+    empty_t_pelvis_cam: np.ndarray,
+    cfg: SilhouetteCompletionConfig,
+) -> None:
+    """Validate that empty-belt and item captures share resolution, intrinsics, pose."""
+    if item_rgb_shape != empty_rgb_shape:
+        raise ValueError(
+            "Item and empty-belt RGB-D captures must share the same image resolution: "
+            f"item={item_rgb_shape} vs empty={empty_rgb_shape}"
+        )
+
+    intr_mismatch = (
+        (item_intr.width, item_intr.height) != (empty_intr.width, empty_intr.height)
+        or not np.allclose(
+            [item_intr.fx, item_intr.fy, item_intr.cx, item_intr.cy],
+            [empty_intr.fx, empty_intr.fy, empty_intr.cx, empty_intr.cy],
+            rtol=1e-4,
+            atol=1e-3,
+        )
+        or item_intr.distortion_model != empty_intr.distortion_model
+        or len(item_intr.D) != len(empty_intr.D)
+        or not np.allclose(item_intr.D, empty_intr.D, rtol=1e-4, atol=1e-4)
+    )
+    if intr_mismatch:
+        raise ValueError(
+            "Item and empty-belt captures have mismatched color_intrinsics for "
+            "pixel-wise silhouette subtraction: "
+            f"item=({item_intr.width}x{item_intr.height}, "
+            f"fx={item_intr.fx:.3f}, fy={item_intr.fy:.3f}, "
+            f"cx={item_intr.cx:.3f}, cy={item_intr.cy:.3f}, "
+            f"model={item_intr.distortion_model}) vs "
+            f"empty=({empty_intr.width}x{empty_intr.height}, "
+            f"fx={empty_intr.fx:.3f}, fy={empty_intr.fy:.3f}, "
+            f"cx={empty_intr.cx:.3f}, cy={empty_intr.cy:.3f}, "
+            f"model={empty_intr.distortion_model})"
+        )
+
+    t_item = np.asarray(item_t_pelvis_cam, dtype=np.float64)
+    t_empty = np.asarray(empty_t_pelvis_cam, dtype=np.float64)
+    if (
+        t_item.shape != (4, 4)
+        or t_empty.shape != (4, 4)
+        or not np.all(np.isfinite(t_item))
+        or not np.all(np.isfinite(t_empty))
+    ):
+        raise ValueError(
+            "Item and empty-belt captures must have finite 4x4 T_pelvis_camera "
+            "transforms"
+        )
+
+    trans_diff_m = float(np.linalg.norm(t_item[:3, 3] - t_empty[:3, 3]))
+    r_rel = t_item[:3, :3].T @ t_empty[:3, :3]
+    cos_theta = float(np.clip(0.5 * (np.trace(r_rel) - 1.0), -1.0, 1.0))
+    rot_diff_deg = math.degrees(math.acos(cos_theta))
+    if trans_diff_m > float(cfg.max_camera_translation_diff_m) or rot_diff_deg > float(
+        cfg.max_camera_rotation_diff_deg
+    ):
+        raise ValueError(
+            "Item and empty-belt T_pelvis_camera poses differ too much for "
+            "pixel-wise silhouette subtraction: "
+            f"translation_diff={trans_diff_m:.4f} m "
+            f"(max={float(cfg.max_camera_translation_diff_m):.4f} m), "
+            f"rotation_diff={rot_diff_deg:.2f} deg "
+            f"(max={float(cfg.max_camera_rotation_diff_deg):.2f} deg)"
+        )
 
 
 def _compute_belt_slab_roi_mask(
@@ -340,10 +414,8 @@ def _carve_parallax_free_footprint(
 
 
 def complete_item_silhouette_from_rgbd(
-    item_capture: RawCapture,
-    empty_belt_capture: RawCapture,
+    rgbd_context: SilhouetteRgbdContext,
     *,
-    T_world_pelvis: np.ndarray,
     conveyor_belt: ConveyorBeltBox,
     leveling: BeltLevelingTransform,
     leveled_cluster_pts: np.ndarray,
@@ -351,7 +423,6 @@ def complete_item_silhouette_from_rgbd(
     voxel_size_m: float,
     belt_xy_margin_m: float = 0.0,
     max_height_above_belt_m: float = 0.50,
-    rgbd_icp_transform: Optional[np.ndarray] = None,
     config: Optional[SilhouetteCompletionConfig] = None,
 ) -> SilhouetteCompletionResult:
     """Recover missing/collapsed item columns via empty-belt RGB-D subtraction."""
@@ -364,26 +435,31 @@ def complete_item_silhouette_from_rgbd(
         raise ValueError("Cannot run silhouette completion on an empty item cluster")
 
     item_rgb, item_depth, item_t_pelvis_cam, item_intr = _build_median_rgbd_composite(
-        item_capture, cfg, "item"
+        rgbd_context.item_capture, cfg, "item"
     )
-    empty_rgb, empty_depth, _, _ = _build_median_rgbd_composite(
-        empty_belt_capture, cfg, "empty_belt"
+    empty_rgb, empty_depth, empty_t_pelvis_cam, empty_intr = (
+        _build_median_rgbd_composite(rgbd_context.empty_belt_capture, cfg, "empty_belt")
     )
-    if item_rgb.shape[:2] != empty_rgb.shape[:2]:
-        raise ValueError(
-            "Item and empty-belt RGB-D captures must share the same image resolution: "
-            f"item={item_rgb.shape[:2]} vs empty={empty_rgb.shape[:2]}"
-        )
+    _validate_empty_belt_alignment(
+        item_rgb.shape[:2],
+        empty_rgb.shape[:2],
+        item_intr,
+        empty_intr,
+        item_t_pelvis_cam,
+        empty_t_pelvis_cam,
+        cfg,
+    )
 
-    t_wp = np.asarray(T_world_pelvis, dtype=np.float64)
+    t_wp = np.asarray(rgbd_context.T_world_pelvis, dtype=np.float64)
     t_icp = (
         np.eye(4, dtype=np.float64)
-        if rgbd_icp_transform is None
-        else np.asarray(rgbd_icp_transform, dtype=np.float64)
+        if rgbd_context.rgbd_icp_transform is None
+        else np.asarray(rgbd_context.rgbd_icp_transform, dtype=np.float64)
     )
     t_world_cam = t_wp @ t_icp @ item_t_pelvis_cam
 
-    target_height_m = float(np.percentile(pts[:, 2], float(cfg.height_percentile)))
+    col_max_z, _ = summarize_xy_columns(pts, cell_size_m=max(1e-3, float(voxel_size_m)))
+    target_height_m = float(np.percentile(col_max_z, float(cfg.height_percentile)))
     if not math.isfinite(target_height_m) or target_height_m <= 1e-4:
         return SilhouetteCompletionResult(
             completed_pts_leveled=pts,

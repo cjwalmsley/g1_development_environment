@@ -184,6 +184,19 @@ def _intact_item_mask(
     return np.asarray(~dropped, dtype=bool)
 
 
+def _collapse_dropped_item_points(
+    local_pts: np.ndarray,
+    intact_mask: np.ndarray,
+    size_xyz: Tuple[float, float, float],
+) -> np.ndarray:
+    """Clamp dropped item points above belt_z_margin_m but below collapse_ratio * h."""
+    h = float(size_xyz[2])
+    collapsed_height_m = min(0.50 * h, max(0.022, 0.45 * h))
+    collapsed_pts = np.array(local_pts[~intact_mask], dtype=np.float64, copy=True)
+    collapsed_pts[:, 2] = np.minimum(collapsed_pts[:, 2], -0.5 * h + collapsed_height_m)
+    return collapsed_pts
+
+
 def build_volumetric_conveyor_obstacles(
     belt: SyntheticBeltSpec,
     *,
@@ -565,7 +578,19 @@ def _build_synthetic_raw_capture(
         intact_lidar = _intact_item_mask(
             item_local_raw, item_size_xyz, item_depth_dropout_mode
         )
-        item_local = item_local_raw[intact_lidar]
+        if item_depth_dropout_mode == "partial_depth_collapse" and not np.all(
+            intact_lidar
+        ):
+            item_local = np.vstack(
+                [
+                    item_local_raw[intact_lidar],
+                    _collapse_dropped_item_points(
+                        item_local_raw, intact_lidar, item_size_xyz
+                    ),
+                ]
+            )
+        else:
+            item_local = item_local_raw[intact_lidar]
         item_center_local_belt = np.array(
             [
                 float(item_center_belt_xy[0]),
@@ -719,6 +744,22 @@ def _build_synthetic_raw_capture(
         rgbd_color_parts.append(
             np.tile(np.array(item_rgb, dtype=np.uint8), (len(item_dense_world), 1))
         )
+        if item_depth_dropout_mode == "partial_depth_collapse" and not np.all(
+            intact_dense
+        ):
+            collapsed_dense_local = _collapse_dropped_item_points(
+                item_dense_raw, intact_dense, item_size_xyz
+            )
+            collapsed_dense_world = (
+                collapsed_dense_local @ r_item_world.T + item_center_world
+            ).astype(np.float64)
+            rgbd_world_parts.append(collapsed_dense_world)
+            rgbd_color_parts.append(
+                np.tile(
+                    np.array(item_rgb, dtype=np.uint8),
+                    (len(collapsed_dense_world), 1),
+                )
+            )
         if not np.all(intact_dense):
             dropped_dense_world = (
                 item_dense_raw[~intact_dense] @ r_item_world.T + item_center_world

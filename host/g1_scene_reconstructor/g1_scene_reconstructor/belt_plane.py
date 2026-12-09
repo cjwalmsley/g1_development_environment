@@ -272,10 +272,3 @@ def compute_belt_leveling_transform(
         target_pivot=target_pivot,
         r_align=r_align,
     )
-
-
-def level_points_to_canonical_belt_top(
-    cluster_pts: np.ndarray, plane: BeltPlane
-) -> np.ndarray:
-    """Rigidly level cluster points from the fitted local plane onto canonical Z=0."""
-    return compute_belt_leveling_transform(cluster_pts, plane).to_leveled(cluster_pts)

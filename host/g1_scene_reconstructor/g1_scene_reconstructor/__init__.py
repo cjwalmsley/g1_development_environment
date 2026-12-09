@@ -99,6 +99,7 @@ from g1_scene_reconstructor.types import (
     ObstacleMeshConfig,
     PrimitiveFitConfig,
     PrimitiveFitSummary,
+    PrimitiveShape,
     RawCapture,
     ReconstructionConfig,
     ReconstructionResult,
@@ -108,7 +109,9 @@ from g1_scene_reconstructor.types import (
     SelfFilterConfig,
     SilhouetteCompletionConfig,
     SilhouetteCompletionSummary,
+    SilhouetteRgbdContext,
     StaticObstacleMeshResult,
+    parse_primitive_shape,
 )
 
 __version__ = "0.1.0"
@@ -144,6 +147,7 @@ __all__ = [
     "PreviewGeometries",
     "PrimitiveFitConfig",
     "PrimitiveFitSummary",
+    "PrimitiveShape",
     "RawCapture",
     "ReconstructionConfig",
     "ReconstructionResult",
@@ -156,6 +160,7 @@ __all__ = [
     "SilhouetteCompletionConfig",
     "SilhouetteCompletionResult",
     "SilhouetteCompletionSummary",
+    "SilhouetteRgbdContext",
     "StaticObstacleMeshResult",
     "VALID_PRIMITIVE_SHAPES",
     "__version__",
@@ -180,6 +185,7 @@ __all__ = [
     "fuse_sensors",
     "load_raw_capture",
     "load_scene_meta",
+    "parse_primitive_shape",
     "preview_scene",
     "reconstruct_item",
     "reconstruct_obstacle_surface_meshes",

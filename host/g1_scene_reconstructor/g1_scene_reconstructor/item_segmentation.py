@@ -53,8 +53,8 @@ from g1_scene_reconstructor.types import (
     ItemReconstructionResult,
     LocalBeltPlaneSummary,
     PrimitiveFitSummary,
-    RawCapture,
     SilhouetteCompletionSummary,
+    SilhouetteRgbdContext,
     _validate_non_negative_finite,
     _validate_positive_finite,
 )
@@ -376,21 +376,11 @@ def segment_item_above_belt(
     conveyor_belt: ConveyorBeltBox,
     config: Optional[ItemReconstructionConfig] = None,
     *,
-    item_capture: Optional[RawCapture] = None,
-    empty_belt_capture: Optional[RawCapture] = None,
-    T_world_pelvis: Optional[np.ndarray] = None,
-    rgbd_icp_transform: Optional[np.ndarray] = None,
+    silhouette_context: Optional[SilhouetteRgbdContext] = None,
 ) -> SegmentedItem:
     """Segment a colored item above the belt into watertight visual mesh and hulls."""
     cfg = config or ItemReconstructionConfig()
     _validate_item_config(cfg)
-    if empty_belt_capture is not None and (
-        item_capture is None or T_world_pelvis is None
-    ):
-        raise ValueError(
-            "empty_belt_capture requires item_capture and T_world_pelvis "
-            "for RGB-D silhouette completion"
-        )
     belt_xy_pts, belt_xy_cols = _filter_points_in_belt_xy(
         points_world, colors, conveyor_belt, cfg
     )
@@ -527,12 +517,9 @@ def segment_item_above_belt(
     leveling = compute_belt_leveling_transform(cluster_pts, active_plane)
     leveled_cluster_pts = leveling.to_leveled(cluster_pts)
 
-    if empty_belt_capture is not None:
-        assert item_capture is not None and T_world_pelvis is not None
+    if silhouette_context is not None:
         completion = complete_item_silhouette_from_rgbd(
-            item_capture,
-            empty_belt_capture,
-            T_world_pelvis=T_world_pelvis,
+            silhouette_context,
             conveyor_belt=conveyor_belt,
             leveling=leveling,
             leveled_cluster_pts=leveled_cluster_pts,
@@ -540,7 +527,6 @@ def segment_item_above_belt(
             voxel_size_m=float(cfg.voxel_size_m),
             belt_xy_margin_m=float(cfg.belt_xy_margin_m),
             max_height_above_belt_m=float(cfg.max_height_above_belt_m),
-            rgbd_icp_transform=rgbd_icp_transform,
             config=cfg.silhouette,
         )
         working_pts = completion.completed_pts_leveled
@@ -664,15 +650,22 @@ def reconstruct_item(
         fused.fused_points_pelvis, scene_meta.T_world_pelvis, dtype=np.float64
     )
 
+    silhouette_context = (
+        SilhouetteRgbdContext(
+            item_capture=capture,
+            empty_belt_capture=empty_belt_capture,
+            T_world_pelvis=scene_meta.T_world_pelvis,
+            rgbd_icp_transform=fused.icp_transform if fused.icp_applied else None,
+        )
+        if empty_belt_capture is not None
+        else None
+    )
     segmented = segment_item_above_belt(
         pts_world,
         fused.fused_colors,
         scene_meta.conveyor_belt,
         config=cfg,
-        item_capture=capture,
-        empty_belt_capture=empty_belt_capture,
-        T_world_pelvis=scene_meta.T_world_pelvis,
-        rgbd_icp_transform=fused.icp_transform if fused.icp_applied else None,
+        silhouette_context=silhouette_context,
     )
 
     cleanup_item_mesh_outputs(scene_dir, resolved_item_name)

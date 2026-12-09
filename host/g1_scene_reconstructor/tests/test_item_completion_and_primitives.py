@@ -86,13 +86,18 @@ def test_shared_minimum_area_rect_2d_and_belt_leveling_round_trip():
 def test_primitive_and_silhouette_configs_validate():
     """PrimitiveFitConfig and SilhouetteCompletionConfig validate bounds."""
     from g1_scene_reconstructor.types import (
+        VALID_PRIMITIVE_SHAPES,
         ItemReconstructionConfig,
         PrimitiveFitConfig,
         SilhouetteCompletionConfig,
-        VALID_PRIMITIVE_SHAPES,
+        parse_primitive_shape,
     )
 
     assert VALID_PRIMITIVE_SHAPES == ("freeform", "cylinder", "box")
+    for shape_name in VALID_PRIMITIVE_SHAPES:
+        assert parse_primitive_shape(shape_name) == shape_name
+    with pytest.raises(ValueError, match="primitive_fit"):
+        parse_primitive_shape("sphere")
 
     default_cfg = ItemReconstructionConfig()
     assert default_cfg.primitive_fit.shape == "freeform"
@@ -100,8 +105,8 @@ def test_primitive_and_silhouette_configs_validate():
     default_cfg.silhouette.validate()
 
     for bad_prim in (
-        PrimitiveFitConfig(shape="sphere"),
-        PrimitiveFitConfig(shape=""),
+        PrimitiveFitConfig(shape="sphere"),  # type: ignore[arg-type]
+        PrimitiveFitConfig(shape=""),  # type: ignore[arg-type]
         PrimitiveFitConfig(cylinder_sections=7),
         PrimitiveFitConfig(height_percentile=0.0),
         PrimitiveFitConfig(height_percentile=101.0),
@@ -125,6 +130,11 @@ def test_primitive_and_silhouette_configs_validate():
         SilhouetteCompletionConfig(collapse_ratio=0.0),
         SilhouetteCompletionConfig(collapse_ratio=1.2),
         SilhouetteCompletionConfig(footprint_grid_step_m=-0.001),
+        SilhouetteCompletionConfig(max_camera_translation_diff_m=-0.01),
+        SilhouetteCompletionConfig(max_camera_translation_diff_m=float("nan")),
+        SilhouetteCompletionConfig(max_camera_rotation_diff_deg=-1.0),
+        SilhouetteCompletionConfig(max_camera_rotation_diff_deg=181.0),
+        SilhouetteCompletionConfig(max_camera_rotation_diff_deg=float("nan")),
     ):
         with pytest.raises(ValueError, match="silhouette"):
             bad_sil.validate()
@@ -248,7 +258,10 @@ def test_complete_item_silhouette_from_rgbd_dropout_collapse_and_tilted_belt(
         SilhouetteCompletionResult,
         complete_item_silhouette_from_rgbd,
     )
-    from g1_scene_reconstructor.types import ItemReconstructionConfig
+    from g1_scene_reconstructor.types import (
+        ItemReconstructionConfig,
+        SilhouetteRgbdContext,
+    )
     from tests.fixtures import (
         SyntheticBeltSpec,
         create_synthetic_item_raw_capture,
@@ -279,7 +292,7 @@ def test_complete_item_silhouette_from_rgbd_dropout_collapse_and_tilted_belt(
     empty_cap = load_raw_capture(empty_dir)
 
     cyl_size = (0.10, 0.10, 0.045)
-    for mode in ("interior_dropout", "depth_collapse"):
+    for mode in ("interior_dropout", "depth_collapse", "partial_depth_collapse"):
         item_dir, _ = create_synthetic_item_raw_capture(
             tmp_path / f"item_{mode}",
             item_name=f"sponge_{mode}",
@@ -329,15 +342,29 @@ def test_complete_item_silhouette_from_rgbd_dropout_collapse_and_tilted_belt(
         cluster_bt, cluster_cols = ranked[0]
         leveling = compute_belt_leveling_transform(cluster_bt, plane)
         leveled_pts = leveling.to_leveled(cluster_bt)
+        expected_xy = (np.array([-0.12, -0.02, 0.0], dtype=np.float64) @ tilt_rot.T)[:2]
 
-        # Before completion, missing half shrinks X span well below 10 cm.
         raw_span_x = float(np.ptp(leveled_pts[:, 0]))
-        assert raw_span_x < 0.07
+        if mode == "partial_depth_collapse":
+            # Partial depth collapse leaves points above belt_z_margin_m (< collapse).
+            assert raw_span_x > 0.085
+            collapsed_half = leveled_pts[leveled_pts[:, 0] > expected_xy[0] + 0.015]
+            assert len(collapsed_half) > 10
+            assert float(np.min(collapsed_half[:, 2])) > cfg.belt_z_margin_m
+            assert float(np.max(collapsed_half[:, 2])) < (
+                cfg.silhouette.collapse_ratio * cyl_size[2]
+            )
+        else:
+            # Before completion, missing half shrinks X span well below 10 cm.
+            assert raw_span_x < 0.07
 
         res = complete_item_silhouette_from_rgbd(
-            item_cap,
-            empty_cap,
-            T_world_pelvis=gt.T_world_pelvis,
+            SilhouetteRgbdContext(
+                item_capture=item_cap,
+                empty_belt_capture=empty_cap,
+                T_world_pelvis=gt.T_world_pelvis,
+                rgbd_icp_transform=fused.icp_transform if fused.icp_applied else None,
+            ),
             conveyor_belt=belt,
             leveling=leveling,
             leveled_cluster_pts=leveled_pts,
@@ -345,7 +372,6 @@ def test_complete_item_silhouette_from_rgbd_dropout_collapse_and_tilted_belt(
             voxel_size_m=cfg.voxel_size_m,
             belt_xy_margin_m=cfg.belt_xy_margin_m,
             max_height_above_belt_m=cfg.max_height_above_belt_m,
-            rgbd_icp_transform=fused.icp_transform if fused.icp_applied else None,
             config=cfg.silhouette,
         )
         assert isinstance(res, SilhouetteCompletionResult)
@@ -360,16 +386,22 @@ def test_complete_item_silhouette_from_rgbd_dropout_collapse_and_tilted_belt(
         assert comp_spans[0] == pytest.approx(0.10, abs=0.015)
         assert comp_spans[1] == pytest.approx(0.10, abs=0.015)
         comp_center = np.mean(res.completed_pts_leveled[:, :2], axis=0)
-        expected_xy = (np.array([-0.12, -0.02, 0.0], dtype=np.float64) @ tilt_rot.T)[:2]
         assert np.linalg.norm(comp_center - expected_xy) < 0.015
+        if mode == "partial_depth_collapse":
+            lifted_half = res.completed_pts_leveled[
+                res.completed_pts_leveled[:, 0] > expected_xy[0] + 0.015
+            ]
+            assert float(np.max(lifted_half[:, 2])) > 0.040
 
-    # Also verify validation errors on bad captures.
+    # Also verify validation errors on bad/misaligned captures.
     no_frames_cap = replace(empty_cap, rgbd_frames=[])
     with pytest.raises(ValueError, match="rgbd_frames"):
         complete_item_silhouette_from_rgbd(
-            item_cap,
-            no_frames_cap,
-            T_world_pelvis=gt.T_world_pelvis,
+            SilhouetteRgbdContext(
+                item_capture=item_cap,
+                empty_belt_capture=no_frames_cap,
+                T_world_pelvis=gt.T_world_pelvis,
+            ),
             conveyor_belt=belt,
             leveling=leveling,
             leveled_cluster_pts=leveled_pts,
@@ -379,9 +411,11 @@ def test_complete_item_silhouette_from_rgbd_dropout_collapse_and_tilted_belt(
     no_intr_cap = replace(item_cap, color_intrinsics=None)
     with pytest.raises(ValueError, match="color_intrinsics"):
         complete_item_silhouette_from_rgbd(
-            no_intr_cap,
-            empty_cap,
-            T_world_pelvis=gt.T_world_pelvis,
+            SilhouetteRgbdContext(
+                item_capture=no_intr_cap,
+                empty_belt_capture=empty_cap,
+                T_world_pelvis=gt.T_world_pelvis,
+            ),
             conveyor_belt=belt,
             leveling=leveling,
             leveled_cluster_pts=leveled_pts,
@@ -395,15 +429,166 @@ def test_complete_item_silhouette_from_rgbd_dropout_collapse_and_tilted_belt(
     mismatched_cap = replace(empty_cap, rgbd_frames=[bad_frame])
     with pytest.raises(ValueError, match="resolution"):
         complete_item_silhouette_from_rgbd(
-            item_cap,
-            mismatched_cap,
-            T_world_pelvis=gt.T_world_pelvis,
+            SilhouetteRgbdContext(
+                item_capture=item_cap,
+                empty_belt_capture=mismatched_cap,
+                T_world_pelvis=gt.T_world_pelvis,
+            ),
             conveyor_belt=belt,
             leveling=leveling,
             leveled_cluster_pts=leveled_pts,
             cluster_cols=cluster_cols,
             voxel_size_m=cfg.voxel_size_m,
         )
+
+    assert empty_cap.color_intrinsics is not None
+    shifted_intr = replace(
+        empty_cap.color_intrinsics, fx=empty_cap.color_intrinsics.fx + 25.0
+    )
+    with pytest.raises(ValueError, match="color_intrinsics"):
+        complete_item_silhouette_from_rgbd(
+            SilhouetteRgbdContext(
+                item_capture=item_cap,
+                empty_belt_capture=replace(empty_cap, color_intrinsics=shifted_intr),
+                T_world_pelvis=gt.T_world_pelvis,
+            ),
+            conveyor_belt=belt,
+            leveling=leveling,
+            leveled_cluster_pts=leveled_pts,
+            cluster_cols=cluster_cols,
+            voxel_size_m=cfg.voxel_size_m,
+        )
+
+    shifted_tf = np.array(empty_cap.rgbd_frames[0].T_pelvis_camera, copy=True)
+    shifted_tf[0, 3] += 0.05
+    shifted_pose_cap = replace(
+        empty_cap,
+        rgbd_frames=[replace(empty_cap.rgbd_frames[0], T_pelvis_camera=shifted_tf)],
+    )
+    with pytest.raises(ValueError, match="T_pelvis_camera"):
+        complete_item_silhouette_from_rgbd(
+            SilhouetteRgbdContext(
+                item_capture=item_cap,
+                empty_belt_capture=shifted_pose_cap,
+                T_world_pelvis=gt.T_world_pelvis,
+            ),
+            conveyor_belt=belt,
+            leveling=leveling,
+            leveled_cluster_pts=leveled_pts,
+            cluster_cols=cluster_cols,
+            voxel_size_m=cfg.voxel_size_m,
+        )
+
+    rotated_tf = np.array(empty_cap.rgbd_frames[0].T_pelvis_camera, copy=True)
+    rotated_tf[:3, :3] = (
+        rotated_tf[:3, :3] @ Rotation.from_euler("z", 5.0, degrees=True).as_matrix()
+    )
+    rotated_pose_cap = replace(
+        empty_cap,
+        rgbd_frames=[replace(empty_cap.rgbd_frames[0], T_pelvis_camera=rotated_tf)],
+    )
+    with pytest.raises(ValueError, match="T_pelvis_camera"):
+        complete_item_silhouette_from_rgbd(
+            SilhouetteRgbdContext(
+                item_capture=item_cap,
+                empty_belt_capture=rotated_pose_cap,
+                T_world_pelvis=gt.T_world_pelvis,
+            ),
+            conveyor_belt=belt,
+            leveling=leveling,
+            leveled_cluster_pts=leveled_pts,
+            cluster_cols=cluster_cols,
+            voxel_size_m=cfg.voxel_size_m,
+        )
+
+    jitter_tf = np.array(empty_cap.rgbd_frames[0].T_pelvis_camera, copy=True)
+    jitter_tf[0, 3] += 0.005
+    jitter_tf[:3, :3] = (
+        jitter_tf[:3, :3] @ Rotation.from_euler("z", 0.5, degrees=True).as_matrix()
+    )
+    jitter_pose_cap = replace(
+        empty_cap,
+        rgbd_frames=[replace(empty_cap.rgbd_frames[0], T_pelvis_camera=jitter_tf)],
+    )
+    jitter_res = complete_item_silhouette_from_rgbd(
+        SilhouetteRgbdContext(
+            item_capture=item_cap,
+            empty_belt_capture=jitter_pose_cap,
+            T_world_pelvis=gt.T_world_pelvis,
+            rgbd_icp_transform=fused.icp_transform if fused.icp_applied else None,
+        ),
+        conveyor_belt=belt,
+        leveling=leveling,
+        leveled_cluster_pts=leveled_pts,
+        cluster_cols=cluster_cols,
+        voxel_size_m=cfg.voxel_size_m,
+        belt_xy_margin_m=cfg.belt_xy_margin_m,
+        max_height_above_belt_m=cfg.max_height_above_belt_m,
+        config=cfg.silhouette,
+    )
+    assert jitter_res.summary.used is True
+
+
+def test_primitive_fit_unbiased_height_and_color_with_vertical_column_stacks():
+    """Tall stacked completion columns must not bias primitive height or RGB."""
+    from g1_scene_reconstructor.primitive_fit import fit_item_primitive
+    from g1_scene_reconstructor.types import PrimitiveFitConfig
+
+    # 1. Tall two-tone cylinder (h = 0.16 m): left half single top layer (red),
+    # right half densely stacked with 64 vertical points per column (green).
+    r_gt = 0.050
+    h_gt = 0.160
+    xs = np.linspace(-r_gt, r_gt, 29)
+    ys = np.linspace(-r_gt, r_gt, 29)
+    gx, gy = np.meshgrid(xs, ys)
+    disk_xy = np.column_stack([gx.ravel(), gy.ravel()])
+    disk_xy = disk_xy[np.hypot(disk_xy[:, 0], disk_xy[:, 1]) <= r_gt]
+
+    left_xy = disk_xy[disk_xy[:, 0] <= 0.0]
+    right_xy = disk_xy[disk_xy[:, 0] > 0.0]
+    left_pts = np.column_stack([left_xy, np.full(len(left_xy), h_gt)])
+    left_cols = np.tile(np.array([0.90, 0.10, 0.10]), (len(left_pts), 1))
+
+    z_stack = np.linspace(0.0025, h_gt, 64)
+    right_pts = np.column_stack(
+        [np.repeat(right_xy, len(z_stack), axis=0), np.tile(z_stack, len(right_xy))]
+    )
+    right_cols = np.tile(np.array([0.10, 0.90, 0.10]), (len(right_pts), 1))
+
+    cyl_pts = np.vstack([left_pts, right_pts])
+    cyl_cols = np.vstack([left_cols, right_cols])
+    fitted_cyl = fit_item_primitive(
+        cyl_pts, cyl_cols, PrimitiveFitConfig(shape="cylinder")
+    )
+    assert fitted_cyl.summary.height_m == pytest.approx(h_gt, abs=0.002)
+    mean_cyl_rgb = np.mean(np.asarray(fitted_cyl.visual_mesh.vertex_colors), axis=0)
+    assert np.allclose(mean_cyl_rgb, [0.50, 0.50, 0.10], atol=0.05)
+
+    # 2. Tall two-tone oriented box (0.14 x 0.08 x 0.15 m).
+    box_h = 0.150
+    bx = np.linspace(-0.07, 0.07, 29)
+    by = np.linspace(-0.04, 0.04, 17)
+    gbx, gby = np.meshgrid(bx, by)
+    box_xy = np.column_stack([gbx.ravel(), gby.ravel()])
+    b_left = box_xy[box_xy[:, 0] <= 0.0]
+    b_right = box_xy[box_xy[:, 0] > 0.0]
+    b_left_pts = np.column_stack([b_left, np.full(len(b_left), box_h)])
+    b_left_cols = np.tile(np.array([0.90, 0.10, 0.10]), (len(b_left_pts), 1))
+
+    bz_stack = np.linspace(0.0025, box_h, 60)
+    b_right_pts = np.column_stack(
+        [np.repeat(b_right, len(bz_stack), axis=0), np.tile(bz_stack, len(b_right))]
+    )
+    b_right_cols = np.tile(np.array([0.10, 0.90, 0.10]), (len(b_right_pts), 1))
+
+    fitted_box = fit_item_primitive(
+        np.vstack([b_left_pts, b_right_pts]),
+        np.vstack([b_left_cols, b_right_cols]),
+        PrimitiveFitConfig(shape="box"),
+    )
+    assert fitted_box.summary.height_m == pytest.approx(box_h, abs=0.002)
+    mean_box_rgb = np.mean(np.asarray(fitted_box.visual_mesh.vertex_colors), axis=0)
+    assert np.allclose(mean_box_rgb, [0.50, 0.50, 0.10], atol=0.05)
 
 
 def test_reconstruct_item_cli_completion_primitives_composition_and_exports(

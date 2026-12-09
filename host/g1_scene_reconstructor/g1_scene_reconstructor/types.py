@@ -4,14 +4,33 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
 
 import numpy as np
 
 _ITEM_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _RESERVED_ITEM_NAMES = frozenset({"floor", "conveyor_belt"})
 _RESERVED_ITEM_PREFIXES = ("static_obstacle_",)
-VALID_PRIMITIVE_SHAPES: Tuple[str, ...] = ("freeform", "cylinder", "box")
+PrimitiveShape = Literal["freeform", "cylinder", "box"]
+VALID_PRIMITIVE_SHAPES: Tuple[PrimitiveShape, ...] = (
+    "freeform",
+    "cylinder",
+    "box",
+)
+
+
+def parse_primitive_shape(value: str) -> PrimitiveShape:
+    """Parse and validate a primitive shape literal."""
+    if value == "freeform":
+        return "freeform"
+    if value == "cylinder":
+        return "cylinder"
+    if value == "box":
+        return "box"
+    raise ValueError(
+        f"primitive_fit.shape must be one of {VALID_PRIMITIVE_SHAPES}, "
+        f"got {value!r}"
+    )
 
 
 def _parse_finite_floats(
@@ -884,6 +903,8 @@ class SilhouetteCompletionConfig:
     height_percentile: float = 90.0
     collapse_ratio: float = 0.65
     footprint_grid_step_m: float = 0.0
+    max_camera_translation_diff_m: float = 0.02
+    max_camera_rotation_diff_deg: float = 2.0
 
     def validate(self) -> None:
         """Validate RGB-D silhouette completion thresholds and bounds."""
@@ -925,6 +946,26 @@ class SilhouetteCompletionConfig:
         _validate_non_negative_finite(
             self.footprint_grid_step_m, "silhouette.footprint_grid_step_m"
         )
+        _validate_non_negative_finite(
+            self.max_camera_translation_diff_m,
+            "silhouette.max_camera_translation_diff_m",
+        )
+        max_cam_rot = float(self.max_camera_rotation_diff_deg)
+        if not math.isfinite(max_cam_rot) or max_cam_rot < 0.0 or max_cam_rot > 180.0:
+            raise ValueError(
+                "silhouette.max_camera_rotation_diff_deg must be finite in "
+                f"[0, 180], got {self.max_camera_rotation_diff_deg}"
+            )
+
+
+@dataclass(frozen=True)
+class SilhouetteRgbdContext:
+    """Co-dependent RGB-D inputs for empty-belt silhouette completion."""
+
+    item_capture: RawCapture
+    empty_belt_capture: RawCapture
+    T_world_pelvis: np.ndarray
+    rgbd_icp_transform: Optional[np.ndarray] = None
 
 
 @dataclass(frozen=True)
@@ -941,17 +982,13 @@ class SilhouetteCompletionSummary:
 class PrimitiveFitConfig:
     """Parameters for optional analytic primitive fitting of segmented items."""
 
-    shape: str = "freeform"
+    shape: PrimitiveShape = "freeform"
     cylinder_sections: int = 32
     height_percentile: float = 95.0
 
     def validate(self) -> None:
         """Validate primitive fitting shape selection and parameters."""
-        if self.shape not in VALID_PRIMITIVE_SHAPES:
-            raise ValueError(
-                f"primitive_fit.shape must be one of {VALID_PRIMITIVE_SHAPES}, "
-                f"got {self.shape!r}"
-            )
+        parse_primitive_shape(self.shape)
         if int(self.cylinder_sections) < 8:
             raise ValueError(
                 "primitive_fit.cylinder_sections must be >= 8, "
@@ -964,7 +1001,7 @@ class PrimitiveFitConfig:
 class PrimitiveFitSummary:
     """Diagnostics for optional primitive shape fitting on a segmented item."""
 
-    shape: str = "freeform"
+    shape: PrimitiveShape = "freeform"
     radius_m: Optional[float] = None
     height_m: Optional[float] = None
     yaw_deg: float = 0.0
