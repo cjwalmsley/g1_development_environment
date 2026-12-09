@@ -6,16 +6,17 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HAS_REALSENSE_CONFIG=false
+REALSENSE_CONFIG_PATH=""
 if [[ -f "${SCRIPT_DIR}/realsense_config.sh" ]]; then
-    # shellcheck disable=SC1091
-    source "${SCRIPT_DIR}/realsense_config.sh"
-    HAS_REALSENSE_CONFIG=true
+    REALSENSE_CONFIG_PATH="${SCRIPT_DIR}/realsense_config.sh"
 elif [[ -f "${HOME}/g1_pc2_realsense/realsense_config.sh" ]]; then
-    # shellcheck disable=SC1091
-    source "${HOME}/g1_pc2_realsense/realsense_config.sh"
-    HAS_REALSENSE_CONFIG=true
+    REALSENSE_CONFIG_PATH="${HOME}/g1_pc2_realsense/realsense_config.sh"
+else
+    echo "Error: realsense_config.sh not found in '${SCRIPT_DIR}' or '${HOME}/g1_pc2_realsense'." >&2
+    exit 1
 fi
+# shellcheck disable=SC1090
+source "${REALSENSE_CONFIG_PATH}"
 
 TARGET="${G1_PC2_TARGET:-unitree@192.168.123.164}"
 CONTAINER_NAME="${CONTAINER_NAME:-g1_pc2_realsense}"
@@ -23,44 +24,7 @@ IMAGE_TAG="${IMAGE_TAG:-g1-pc2-realsense:arm64}"
 CYCLONEDDS_CONFIG_OVERRIDE="${CYCLONEDDS_CONFIG:-}"
 MSCLI_BIN="${MSCLI_BIN:-/unitree/sbin/mscli}"
 
-if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
-    realsense_init_defaults
-else
-    REALSENSE_CAMERA_NAME="${REALSENSE_CAMERA_NAME:-d435}"
-    REALSENSE_CAMERA_NAMESPACE="${REALSENSE_CAMERA_NAMESPACE:-camera}"
-    REALSENSE_COLOR_PROFILE="${REALSENSE_COLOR_PROFILE:-848x480x15}"
-    REALSENSE_DEPTH_PROFILE="${REALSENSE_DEPTH_PROFILE:-848x480x15}"
-    REALSENSE_HOLE_FILLING_ENABLE="${REALSENSE_HOLE_FILLING_ENABLE:-true}"
-    REALSENSE_HOLE_FILLING_MODE="${REALSENSE_HOLE_FILLING_MODE:-}"
-    REALSENSE_DEPTH_VISUAL_PRESET="${REALSENSE_DEPTH_VISUAL_PRESET-high_density}"
-    REALSENSE_LASER_POWER="${REALSENSE_LASER_POWER-150}"
-    REALSENSE_DEPTH_AUTO_EXPOSURE="${REALSENSE_DEPTH_AUTO_EXPOSURE:-}"
-    REALSENSE_DEPTH_EXPOSURE="${REALSENSE_DEPTH_EXPOSURE:-}"
-    REALSENSE_DEPTH_GAIN="${REALSENSE_DEPTH_GAIN:-}"
-    REALSENSE_COLOR_AUTO_EXPOSURE="${REALSENSE_COLOR_AUTO_EXPOSURE:-}"
-    REALSENSE_COLOR_EXPOSURE="${REALSENSE_COLOR_EXPOSURE:-}"
-    REALSENSE_COLOR_GAIN="${REALSENSE_COLOR_GAIN:-}"
-fi
-
-CORE_REALSENSE_VARS=(
-    REALSENSE_CAMERA_NAME
-    REALSENSE_CAMERA_NAMESPACE
-    REALSENSE_COLOR_PROFILE
-    REALSENSE_DEPTH_PROFILE
-    REALSENSE_HOLE_FILLING_ENABLE
-    REALSENSE_DEPTH_VISUAL_PRESET
-    REALSENSE_LASER_POWER
-)
-
-OPTIONAL_REALSENSE_VARS=(
-    REALSENSE_HOLE_FILLING_MODE
-    REALSENSE_DEPTH_AUTO_EXPOSURE
-    REALSENSE_DEPTH_EXPOSURE
-    REALSENSE_DEPTH_GAIN
-    REALSENSE_COLOR_AUTO_EXPOSURE
-    REALSENSE_COLOR_EXPOSURE
-    REALSENSE_COLOR_GAIN
-)
+realsense_init_defaults
 
 # Emit active REALSENSE_* key/value pairs into a caller-supplied array.
 # Mode "shell" appends shell-escaped VAR=val; mode "docker" appends -e VAR=val.
@@ -68,8 +32,8 @@ append_realsense_env_args() {
     local mode="$1"
     local -n out_arr="$2"
     local var_name
-    local active_vars=("${CORE_REALSENSE_VARS[@]}")
-    for var_name in "${OPTIONAL_REALSENSE_VARS[@]}"; do
+    local active_vars=("${REALSENSE_CORE_VARS[@]}")
+    for var_name in "${REALSENSE_OPTIONAL_VARS[@]}"; do
         if [[ -n "${!var_name}" ]]; then
             active_vars+=("${var_name}")
         fi
@@ -101,13 +65,9 @@ Options:
   --host <user@host>            Alias for --target
   --no-logs                     Start container without following docker logs
   -h, --help                    Show this help message and exit
-EOF
-    if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
-        echo ""
-        echo "Camera & depth quality options:"
-        realsense_print_common_options
-    fi
-    cat <<EOF
+
+Camera & depth quality options:
+$(realsense_print_common_options)
 
 Environment overrides:
   G1_PC2_TARGET                  SSH target (default: unitree@192.168.123.164)
@@ -115,10 +75,8 @@ Environment overrides:
   IMAGE_TAG                      Docker image tag (default: g1-pc2-realsense:arm64)
   CYCLONEDDS_CONFIG              Path to cyclonedds_pc2.xml on PC2
                                  (default: \$HOME/g1_pc2_realsense/cyclonedds_pc2.xml)
+$(realsense_print_common_env)
 EOF
-    if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
-        realsense_print_common_env
-    fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -154,15 +112,13 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
-            if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
-                rc=0
-                realsense_parse_common_flag "$1" "${2-}" || rc=$?
-                if [[ "${rc}" -eq 0 ]]; then
-                    shift "${REALSENSE_PARSED_SHIFT}"
-                    continue
-                elif [[ "${rc}" -eq 2 ]]; then
-                    exit 2
-                fi
+            rc=0
+            realsense_parse_common_flag "$1" "${2-}" || rc=$?
+            if [[ "${rc}" -eq 0 ]]; then
+                shift "${REALSENSE_PARSED_SHIFT}"
+                continue
+            elif [[ "${rc}" -eq 2 ]]; then
+                exit 2
             fi
             echo "Error: unknown option: $1" >&2
             usage >&2
@@ -171,9 +127,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "${HAS_REALSENSE_CONFIG}" == "true" ]]; then
-    realsense_resolve_config || exit 2
-fi
+realsense_resolve_config || exit 2
 
 if [[ -z "${MODE}" ]]; then
     if [[ -x "${MSCLI_BIN}" ]]; then
@@ -190,6 +144,7 @@ if [[ "${MODE}" == "remote" ]]; then
     fi
 
     SCRIPT_B64="$(base64 < "${BASH_SOURCE[0]}" | tr -d '\r\n')"
+    CONFIG_B64="$(base64 < "${REALSENSE_CONFIG_PATH}" | tr -d '\r\n')"
     REMOTE_ENV=(
         "CONTAINER_NAME=$(printf '%q' "${CONTAINER_NAME}")"
         "IMAGE_TAG=$(printf '%q' "${IMAGE_TAG}")"
@@ -207,7 +162,7 @@ if [[ "${MODE}" == "remote" ]]; then
     printf -v ENV_PREFIX '%s ' "${REMOTE_ENV[@]}"
     printf -v ARG_SUFFIX '%q ' "${REMOTE_ARGS[@]}"
 
-    REMOTE_CMD="tmp=\$(mktemp /tmp/g1_start_realsense.XXXXXX.sh); trap 'rm -f \"\$tmp\"' EXIT INT TERM; printf '%s' '${SCRIPT_B64}' | base64 -d > \"\$tmp\"; ${ENV_PREFIX}bash \"\$tmp\" ${ARG_SUFFIX}"
+    REMOTE_CMD="tmpdir=\$(mktemp -d \"\${TMPDIR:-/tmp}/g1_start_realsense.XXXXXX\"); trap 'rm -rf \"\$tmpdir\"' EXIT INT TERM; printf '%s' '${SCRIPT_B64}' | base64 -d > \"\$tmpdir/start_realsense.sh\"; printf '%s' '${CONFIG_B64}' | base64 -d > \"\$tmpdir/realsense_config.sh\"; ${ENV_PREFIX}bash \"\$tmpdir/start_realsense.sh\" ${ARG_SUFFIX}"
 
     echo "Running RealSense startup on ${TARGET}..."
     exec ssh -t "${TARGET}" "${REMOTE_CMD}"

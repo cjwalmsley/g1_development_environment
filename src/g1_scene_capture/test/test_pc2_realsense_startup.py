@@ -93,20 +93,27 @@ def _install_stub_ros2(tmp_path):
     return bin_dir, args_log, copied_yaml
 
 
+def _build_clean_env(bin_dir, extra_env=None):
+    """Build a clean env without REALSENSE_* vars and prepend bin_dir."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("REALSENSE_")}
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
 def _run_entrypoint(tmp_path, extra_env=None, cli_args=None):
     """Execute entrypoint.sh with a stubbed ros2 binary and clean REALSENSE_* env."""
     bin_dir, args_log, copied_yaml = _install_stub_ros2(tmp_path)
-    env = os.environ.copy()
-    for key in list(env):
-        if key.startswith("REALSENSE_"):
-            env.pop(key)
-    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-    env["HOME"] = str(tmp_path / "home")
-    env["ROS_LOG_DIR"] = str(tmp_path / "ros_log")
-    os.makedirs(env["HOME"], exist_ok=True)
-    os.makedirs(env["ROS_LOG_DIR"], exist_ok=True)
+    home_dir = tmp_path / "home"
+    ros_log_dir = tmp_path / "ros_log"
+    home_dir.mkdir(exist_ok=True)
+    ros_log_dir.mkdir(exist_ok=True)
+
+    merged_env = {"HOME": str(home_dir), "ROS_LOG_DIR": str(ros_log_dir)}
     if extra_env:
-        env.update(extra_env)
+        merged_env.update(extra_env)
+    env = _build_clean_env(bin_dir, merged_env)
 
     cmd = ["bash", ENTRYPOINT_SH] + (cli_args or [])
     res = subprocess.run(
@@ -340,15 +347,10 @@ def _run_start_realsense(tmp_path, cli_args, extra_env=None, script_path=None):
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "cyclonedds_pc2.xml").write_text("<CycloneDDS/>", encoding="utf-8")
 
-    env = os.environ.copy()
-    for key in list(env):
-        if key.startswith("REALSENSE_"):
-            env.pop(key)
-    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-    env["HOME"] = str(home_dir)
-    env["MSCLI_BIN"] = str(mscli_bin)
+    merged_env = {"HOME": str(home_dir), "MSCLI_BIN": str(mscli_bin)}
     if extra_env:
-        env.update(extra_env)
+        merged_env.update(extra_env)
+    env = _build_clean_env(bin_dir, merged_env)
 
     target_script = script_path or START_REALSENSE_SH
     res = subprocess.run(
@@ -375,6 +377,25 @@ def _extract_docker_env(docker_argv):
         else:
             i += 1
     return env_map
+
+
+def test_start_realsense_local_fails_fast_when_realsense_config_missing(tmp_path):
+    isolated_dir = tmp_path / "isolated"
+    isolated_dir.mkdir(parents=True, exist_ok=True)
+    isolated_script = isolated_dir / "start_realsense.sh"
+    isolated_script.write_text(
+        open(START_REALSENSE_SH, encoding="utf-8").read(), encoding="utf-8"
+    )
+    isolated_script.chmod(0o755)
+
+    res, log_dir = _run_start_realsense(
+        tmp_path, ["--local", "--no-logs"], script_path=isolated_script
+    )
+    assert res.returncode != 0
+    assert "realsense_config.sh" in res.stderr
+    assert not (log_dir / "mscli.log").exists()
+    assert not (log_dir / "docker_argv.log").exists()
+    assert not (log_dir / "ssh_argv.log").exists()
 
 
 def test_start_realsense_local_defaults(tmp_path):
@@ -438,7 +459,38 @@ def test_start_realsense_local_cli_overrides_forward_to_docker_run(tmp_path):
     assert docker_env["REALSENSE_COLOR_GAIN"] == "32"
 
 
-def test_start_realsense_remote_forwards_overrides_and_runs_standalone(tmp_path):
+def _execute_remote_cmd_isolated(tmp_path, remote_cmd):
+    """Execute a captured remote SSH command in an isolated remote environment."""
+    remote_root = tmp_path / "remote"
+    remote_root.mkdir(parents=True, exist_ok=True)
+    bin_dir, log_dir, mscli_bin = _install_stub_start_tools(remote_root)
+    home_dir = remote_root / "home"
+    cfg_dir = home_dir / "g1_pc2_realsense"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "cyclonedds_pc2.xml").write_text("<CycloneDDS/>", encoding="utf-8")
+    remote_tmpdir = remote_root / "tmp"
+    remote_tmpdir.mkdir(parents=True, exist_ok=True)
+
+    env = _build_clean_env(
+        bin_dir,
+        {
+            "HOME": str(home_dir),
+            "MSCLI_BIN": str(mscli_bin),
+            "TMPDIR": str(remote_tmpdir),
+        },
+    )
+
+    res = subprocess.run(
+        ["bash", "-c", remote_cmd],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res, log_dir, remote_tmpdir
+
+
+def test_start_realsense_remote_bundles_config_and_forwards_overrides(tmp_path):
     res, log_dir = _run_start_realsense(
         tmp_path,
         [
@@ -465,32 +517,40 @@ def test_start_realsense_remote_forwards_overrides_and_runs_standalone(tmp_path)
     assert "REALSENSE_DEPTH_EXPOSURE=4000" in remote_cmd
     assert "REALSENSE_COLOR_EXPOSURE=100" in remote_cmd
 
-    # Also verify the base64-copied script runs cleanly in --local mode without
-    # realsense_config.sh beside /tmp/...
-    copied_script = tmp_path / "isolated_remote_start.sh"
-    copied_script.write_text(
-        open(START_REALSENSE_SH, encoding="utf-8").read(), encoding="utf-8"
+    remote_res, remote_logs, remote_tmpdir = _execute_remote_cmd_isolated(
+        tmp_path, remote_cmd
     )
-    copied_script.chmod(0o755)
-    isolated_res, isolated_logs = _run_start_realsense(
-        tmp_path,
-        ["--local", "--no-logs"],
-        extra_env={
-            "REALSENSE_DEPTH_VISUAL_PRESET": "high_accuracy",
-            "REALSENSE_LASER_POWER": "60",
-            "REALSENSE_DEPTH_EXPOSURE": "4000",
-            "REALSENSE_COLOR_EXPOSURE": "100",
-        },
-        script_path=copied_script,
-    )
-    assert isolated_res.returncode == 0, isolated_res.stderr
+    assert remote_res.returncode == 0, remote_res.stderr
+    assert list(remote_tmpdir.iterdir()) == []
     docker_env = _extract_docker_env(
-        (isolated_logs / "docker_argv.log").read_text(encoding="utf-8").splitlines()
+        (remote_logs / "docker_argv.log").read_text(encoding="utf-8").splitlines()
     )
     assert docker_env["REALSENSE_DEPTH_VISUAL_PRESET"] == "high_accuracy"
     assert docker_env["REALSENSE_LASER_POWER"] == "60"
     assert docker_env["REALSENSE_DEPTH_EXPOSURE"] == "4000"
     assert docker_env["REALSENSE_COLOR_EXPOSURE"] == "100"
+
+
+def test_start_realsense_remote_preserves_empty_preset_and_laser_power(tmp_path):
+    res, log_dir = _run_start_realsense(
+        tmp_path,
+        ["--remote", "unitree@192.168.123.164", "--no-logs"],
+        extra_env={"REALSENSE_DEPTH_VISUAL_PRESET": "", "REALSENSE_LASER_POWER": ""},
+    )
+    assert res.returncode == 0, res.stderr
+
+    ssh_argv = (log_dir / "ssh_argv.log").read_text(encoding="utf-8").splitlines()
+    remote_cmd = ssh_argv[2]
+    remote_res, remote_logs, remote_tmpdir = _execute_remote_cmd_isolated(
+        tmp_path, remote_cmd
+    )
+    assert remote_res.returncode == 0, remote_res.stderr
+    assert list(remote_tmpdir.iterdir()) == []
+    docker_env = _extract_docker_env(
+        (remote_logs / "docker_argv.log").read_text(encoding="utf-8").splitlines()
+    )
+    assert docker_env["REALSENSE_DEPTH_VISUAL_PRESET"] == ""
+    assert docker_env["REALSENSE_LASER_POWER"] == ""
 
 
 @pytest.mark.parametrize(
@@ -539,10 +599,10 @@ def test_docker_compose_exposes_realsense_depth_quality_env_vars():
         in env_str
     )
     assert (
-        "REALSENSE_DEPTH_VISUAL_PRESET=${REALSENSE_DEPTH_VISUAL_PRESET:-high_density}"
+        "REALSENSE_DEPTH_VISUAL_PRESET=${REALSENSE_DEPTH_VISUAL_PRESET-high_density}"
         in env_str
     )
-    assert "REALSENSE_LASER_POWER=${REALSENSE_LASER_POWER:-150}" in env_str
+    assert "REALSENSE_LASER_POWER=${REALSENSE_LASER_POWER-150}" in env_str
     for optional_var in OPTIONAL_REALSENSE_ENV_VARS:
         assert f"{optional_var}=${{{optional_var}:-}}" in env_str
 
