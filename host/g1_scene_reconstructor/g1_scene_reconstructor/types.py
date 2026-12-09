@@ -800,6 +800,20 @@ class MujocoExportResult:
     spawned_item_names: List[str] = field(default_factory=list)
 
 
+def _validate_positive_finite(value: float, name: str) -> None:
+    """Validate that a numeric parameter is finite and strictly positive."""
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be positive and finite, got {value}")
+
+
+def _validate_non_negative_finite(value: float, name: str) -> None:
+    """Validate that a numeric parameter is finite and non-negative."""
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative, got {value}")
+
+
 @dataclass(frozen=True)
 class LocalBeltPlaneConfig:
     """Parameters for robust local belt-plane fitting and fallback."""
@@ -814,6 +828,38 @@ class LocalBeltPlaneConfig:
     min_xy_span_m: float = 0.08
     max_tilt_deg: float = 10.0
     seed: int = 42
+
+    def validate(self) -> None:
+        """Validate local belt-plane fitting thresholds and bounds."""
+        _validate_positive_finite(self.z_band_m, "local_belt_plane.z_band_m")
+        _validate_positive_finite(
+            self.local_radius_m, "local_belt_plane.local_radius_m"
+        )
+        _validate_non_negative_finite(
+            self.item_exclude_margin_m, "local_belt_plane.item_exclude_margin_m"
+        )
+        _validate_positive_finite(
+            self.ransac_distance_threshold_m,
+            "local_belt_plane.ransac_distance_threshold_m",
+        )
+        if int(self.ransac_iterations) < 1:
+            raise ValueError(
+                "local_belt_plane.ransac_iterations must be >= 1, "
+                f"got {self.ransac_iterations}"
+            )
+        if int(self.min_inliers) < 3:
+            raise ValueError(
+                f"local_belt_plane.min_inliers must be >= 3, got {self.min_inliers}"
+            )
+        _validate_non_negative_finite(
+            self.min_xy_span_m, "local_belt_plane.min_xy_span_m"
+        )
+        max_tilt = float(self.max_tilt_deg)
+        if not math.isfinite(max_tilt) or max_tilt < 0.0 or max_tilt >= 89.0:
+            raise ValueError(
+                "local_belt_plane.max_tilt_deg must be finite in [0, 89), "
+                f"got {self.max_tilt_deg}"
+            )
 
 
 @dataclass
@@ -856,6 +902,15 @@ class ItemReconstructionConfig:
     default_friction: Tuple[float, float, float] = (1.0, 0.005, 0.0001)
 
 
+@dataclass(frozen=True)
+class LocalBeltPlaneSummary:
+    """Diagnostics for optional local belt-plane fitting and subtraction."""
+
+    used: bool = False
+    tilt_deg: float = 0.0
+    inlier_count: int = 0
+
+
 @dataclass
 class ItemReconstructionResult:
     """Paths, metadata, and diagnostics returned by reconstruct_item()."""
@@ -874,9 +929,9 @@ class ItemReconstructionResult:
     visual_triangle_count: int
     collision_hull_count: int
     visual_is_watertight: bool
-    local_belt_plane_used: bool = False
-    local_belt_plane_tilt_deg: float = 0.0
-    local_belt_plane_inlier_count: int = 0
+    local_belt_plane: LocalBeltPlaneSummary = field(
+        default_factory=LocalBeltPlaneSummary
+    )
 
 
 @dataclass

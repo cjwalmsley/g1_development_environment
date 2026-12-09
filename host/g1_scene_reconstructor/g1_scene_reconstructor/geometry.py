@@ -41,3 +41,59 @@ def refine_plane_svd(
         normal = -normal
     d = -float(np.dot(normal, centroid))
     return normal, d
+
+
+def refine_plane_huber_irls(
+    points: np.ndarray,
+    init_normal: np.ndarray,
+    init_d: float,
+    delta: float,
+    *,
+    iterations: int = 3,
+) -> Tuple[np.ndarray, float]:
+    """Refine plane normal and offset via Huber-weighted orthogonal least squares."""
+    pts = np.asarray(points, dtype=np.float64)
+    normal = np.asarray(init_normal, dtype=np.float64)
+    normal = normal / float(np.linalg.norm(normal))
+    if normal[2] < 0.0:
+        normal = -normal
+        d = -float(init_d)
+    else:
+        d = float(init_d)
+
+    safe_delta = max(float(delta), 1e-5)
+    for _ in range(iterations):
+        residuals = pts @ normal + d
+        weights = 1.0 / np.maximum(1.0, np.abs(residuals) / safe_delta)
+        w_sum = float(np.sum(weights))
+        if w_sum <= 1e-12:
+            break
+        mean_pt = np.sum(pts * weights[:, None], axis=0) / w_sum
+        weighted_centered = (pts - mean_pt) * np.sqrt(weights)[:, None]
+        _, _, vt = np.linalg.svd(weighted_centered, full_matrices=False)
+        cand_normal = np.asarray(vt[-1], dtype=np.float64)
+        cand_norm = float(np.linalg.norm(cand_normal))
+        if cand_norm <= 1e-12:
+            break
+        cand_normal = cand_normal / cand_norm
+        if cand_normal[2] < 0.0:
+            cand_normal = -cand_normal
+        normal = cand_normal
+        d = -float(np.dot(normal, mean_pt))
+    return normal, d
+
+
+def rotation_align_normal_to_z(normal: np.ndarray) -> np.ndarray:
+    """Return minimal 3x3 Rodrigues rotation aligning unit normal (+Z) to [0,0,1]."""
+    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+    if 1.0 - nz <= 1e-12:
+        return np.eye(3, dtype=np.float64)
+    skew = np.array(
+        [
+            [0.0, 0.0, -nx],
+            [0.0, 0.0, -ny],
+            [nx, ny, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + skew + (skew @ skew) / (1.0 + nz)

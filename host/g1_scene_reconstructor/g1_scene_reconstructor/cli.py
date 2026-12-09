@@ -338,9 +338,9 @@ def reconstruct_item_main(argv: Optional[Sequence[str]] = None) -> int:
         f"  visual_triangles: {result.visual_triangle_count} "
         f"(watertight={result.visual_is_watertight})\n"
         f"  collision_hulls: {result.collision_hull_count}\n"
-        f"  local_belt_plane: used={result.local_belt_plane_used} "
-        f"(tilt_deg={result.local_belt_plane_tilt_deg:.2f}, "
-        f"inliers={result.local_belt_plane_inlier_count})"
+        f"  local_belt_plane: used={result.local_belt_plane.used} "
+        f"(tilt_deg={result.local_belt_plane.tilt_deg:.2f}, "
+        f"inliers={result.local_belt_plane.inlier_count})"
     )
     return 0
 
