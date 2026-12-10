@@ -182,7 +182,26 @@ if [[ ! -f "${CYCLONEDDS_CONFIG}" ]]; then
 fi
 
 echo "1/4 Stopping video_hub_pc4 service..."
-sudo "${MSCLI_BIN}" stopservice video_hub_pc4
+# Authenticate sudo on the TTY before capturing mscli output so password prompts
+# are never buffered or swallowed, then tolerate mscli exiting non-zero when it
+# explicitly reports "service status:1" (Unitree status 1 = stopped/off).
+sudo -v
+MSCLI_RC=0
+MSCLI_OUT="$(sudo "${MSCLI_BIN}" stopservice video_hub_pc4 2>&1)" || MSCLI_RC=$?
+if [[ "${MSCLI_RC}" -eq 0 ]]; then
+    if [[ -n "${MSCLI_OUT}" ]]; then
+        printf '%s\n' "${MSCLI_OUT}"
+    fi
+elif grep -Eq '^[[:space:]]*service status:[[:space:]]*1[[:space:]]*$' <<< "${MSCLI_OUT}"; then
+    printf '%s\n' "${MSCLI_OUT}"
+    echo "video_hub_pc4 confirmed stopped (mscli exited ${MSCLI_RC})."
+else
+    if [[ -n "${MSCLI_OUT}" ]]; then
+        printf '%s\n' "${MSCLI_OUT}" >&2
+    fi
+    echo "Error: failed to stop video_hub_pc4 (exit code ${MSCLI_RC})." >&2
+    exit "${MSCLI_RC}"
+fi
 
 echo "2/4 Checking for existing container ${CONTAINER_NAME}..."
 EXISTING_CONTAINERS="$(docker ps -a --format '{{.Names}}')"

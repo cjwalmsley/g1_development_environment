@@ -304,27 +304,35 @@ def test_entrypoint_command_passthrough_preserves_backward_compatibility(tmp_pat
     assert argv == []
 
 
-def _install_stub_start_tools(tmp_path):
+def _install_stub_start_tools(tmp_path, mscli_body=None, sudo_body=None):
     """Install stub mscli, sudo, docker, and ssh binaries that log invocations."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     log_dir = tmp_path / "logs"
     log_dir.mkdir(exist_ok=True)
 
+    mscli_script_body = mscli_body if mscli_body is not None else "exit 0\n"
     mscli_bin = bin_dir / "mscli"
     mscli_bin.write_text(
         "#!/usr/bin/env bash\n"
         f'printf "%s\\n" "$*" >> "{log_dir / "mscli.log"}"\n'
-        "exit 0\n",
+        f"{mscli_script_body}",
         encoding="utf-8",
     )
     mscli_bin.chmod(0o755)
 
+    default_sudo_body = (
+        'if [[ "${1:-}" == "-v" ]]; then\n'
+        "    exit 0\n"
+        "fi\n"
+        '"$@"\n'
+    )
+    sudo_script_body = sudo_body if sudo_body is not None else default_sudo_body
     sudo_bin = bin_dir / "sudo"
     sudo_bin.write_text(
         "#!/usr/bin/env bash\n"
         f'printf "%s\\n" "$*" >> "{log_dir / "sudo.log"}"\n'
-        '"$@"\n',
+        f"{sudo_script_body}",
         encoding="utf-8",
     )
     sudo_bin.chmod(0o755)
@@ -339,9 +347,18 @@ def _install_stub_start_tools(tmp_path):
     return bin_dir, log_dir, mscli_bin
 
 
-def _run_start_realsense(tmp_path, cli_args, extra_env=None, script_path=None):
+def _run_start_realsense(
+    tmp_path,
+    cli_args,
+    extra_env=None,
+    script_path=None,
+    mscli_body=None,
+    sudo_body=None,
+):
     """Run start_realsense.sh with stubbed system tools."""
-    bin_dir, log_dir, mscli_bin = _install_stub_start_tools(tmp_path)
+    bin_dir, log_dir, mscli_bin = _install_stub_start_tools(
+        tmp_path, mscli_body=mscli_body, sudo_body=sudo_body
+    )
     home_dir = tmp_path / "home"
     cfg_dir = home_dir / "g1_pc2_realsense"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -631,3 +648,52 @@ def test_entrypoint_negative_laser_power_reports_range_error(tmp_path):
     assert res.returncode != 0
     assert argv == []
     assert "multiple of 30 in [0, 360]" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "mscli_body",
+    [
+        'echo "service status:1"\nexit 1\n',
+        'echo "service status:1" >&2\nexit 1\n',
+    ],
+)
+def test_start_realsense_local_accepts_mscli_nonzero_with_service_status_1(
+    tmp_path, mscli_body
+):
+    res, log_dir = _run_start_realsense(
+        tmp_path, ["--local", "--no-logs"], mscli_body=mscli_body
+    )
+    assert res.returncode == 0, res.stderr
+    assert "service status:1" in res.stdout
+    docker_argv = (log_dir / "docker_argv.log").read_text(encoding="utf-8").splitlines()
+    assert docker_argv[:2] == ["run", "-d"]
+
+
+@pytest.mark.parametrize(
+    "mscli_body",
+    [
+        'echo "service status:0"\nexit 1\n',
+        'echo "service status:10"\nexit 1\n',
+        "exit 1\n",
+    ],
+)
+def test_start_realsense_local_fails_when_mscli_nonzero_without_stopped_status(
+    tmp_path, mscli_body
+):
+    res, log_dir = _run_start_realsense(
+        tmp_path, ["--local", "--no-logs"], mscli_body=mscli_body
+    )
+    assert res.returncode == 1
+    assert "failed to stop video_hub_pc4" in res.stderr
+    assert not (log_dir / "docker_argv.log").exists()
+
+
+def test_start_realsense_local_fails_fast_when_sudo_validation_fails(tmp_path):
+    res, log_dir = _run_start_realsense(
+        tmp_path,
+        ["--local", "--no-logs"],
+        sudo_body='if [[ "${1:-}" == "-v" ]]; then\n    exit 1\nfi\n"$@"\n',
+    )
+    assert res.returncode != 0
+    assert not (log_dir / "mscli.log").exists()
+    assert not (log_dir / "docker_argv.log").exists()
