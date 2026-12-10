@@ -38,6 +38,9 @@ Run on the **Linux host** from the repository root (see [README.md](../README.md
 2. **Start G1 telemetry & TF (`g1_dev_linux`, Terminal A)** — publishes `/joint_states`, `/tf`, and `/tf_static` and opens RViz2:
    ```bash
    docker exec -it g1_dev_linux bash
+   ```
+
+   ```bash
    ros2 launch g1_cognitive_nodes g1_sim_visualisation.launch.py
    ```
 
@@ -56,6 +59,9 @@ Keep the G1 standing still in front of an **empty** conveyor belt.
 1. **Record the static bag (`g1_dev_linux`, Terminal B)** — writes `/workspace/captures/lab_belt/bags/static_<YYYYMMDD_HHMMSS>`:
    ```bash
    docker exec -it g1_dev_linux bash
+   ```
+   
+   ```bash
    ros2 launch g1_scene_capture record_workstation.launch.py \
      scene_name:=lab_belt mode:=static duration_sec:=10.0
    ```
@@ -69,7 +75,15 @@ Keep the G1 standing still in front of an **empty** conveyor belt.
      --scene-name lab_belt
    ```
 
+
+
 3. **Reconstruct the scene (Linux host, `.venv-host`)** — runs FK self-filtering, Mid-360 + D435i fusion, floor grounding, conveyor belt fitting, and static obstacle meshing/CoACD:
+
+   ```bash
+   # set the permissions on the host machine as the data was captured as root in Docker
+   sudo chown -R "$USER:$USER" captures/lab_belt
+   ```
+
    ```bash
    source .venv-host/bin/activate
    reconstruct-scene \
