@@ -29,7 +29,8 @@ g1_development_environment/           # Git Repository Root
 ├── docker/
 │   └── pc2-realsense/          # Standalone linux/arm64 RealSense D435i container for G1 PC2
 ├── docs/
-│   └── agents/                 # Agent issue-tracker, triage-label, and domain-doc conventions
+│   ├── agents/                 # Agent issue-tracker, triage-label, and domain-doc conventions
+│   └── scene-capture-and-simulation.md  # CLI guide: record scenes/items -> MuJoCo & MoveIt 2
 ├── src/                        # Custom ROS 2 Packages (colcon workspace source space)
 │   ├── g1_cognitive_nodes/     # High-level Python cognitive, telemetry & launch package
 │   │   ├── config/             # RViz configs (g1_default.rviz, lab_setup_over_shoulder.rviz)
@@ -121,6 +122,8 @@ docker exec g1_dev_linux sh -lc 'test -O /tmp/.docker.xauth && echo ready'
    ros2 topic info /lowstate     # Publisher count should be >= 1
    ros2 launch g1_cognitive_nodes g1_sim_visualisation.launch.py
    ```
+
+> **Scene & Item Reconstruction (MuJoCo + MoveIt 2):** Once the workstation and D435i are running, follow [docs/scene-capture-and-simulation.md](docs/scene-capture-and-simulation.md) for the step-by-step CLI workflow to record a scene and pickable items and recreate them in MuJoCo and MoveIt 2.
 
 ---
 
