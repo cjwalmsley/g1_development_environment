@@ -37,7 +37,7 @@ docker buildx build \
 if [ "${DEPLOY}" = true ]; then
     echo "Deploying ${IMAGE_TAG} and config to ${TARGET}:~/g1_pc2_realsense/..."
     ssh "${TARGET}" "mkdir -p ~/g1_pc2_realsense"
-    scp "${SCRIPT_DIR}/docker-compose.yml" "${SCRIPT_DIR}/cyclonedds_pc2.xml" "${SCRIPT_DIR}/start_realsense.sh" "${TARGET}:~/g1_pc2_realsense/"
+    scp "${SCRIPT_DIR}/docker-compose.yml" "${SCRIPT_DIR}/cyclonedds_pc2.xml" "${SCRIPT_DIR}/realsense_config.sh" "${SCRIPT_DIR}/start_realsense.sh" "${TARGET}:~/g1_pc2_realsense/"
     docker save "${IMAGE_TAG}" | gzip | ssh "${TARGET}" "gunzip | docker load"
     echo "Deploy complete. Start RealSense on PC2 with:"
     echo "  ~/g1_pc2_realsense/start_realsense.sh"
@@ -49,7 +49,7 @@ else
     echo "Export complete: ${TAR_PATH}"
     echo "To copy, load, and run on PC2 (${TARGET}):"
     echo "  ssh ${TARGET} 'mkdir -p ~/g1_pc2_realsense'"
-    echo "  scp ${TAR_PATH} ${SCRIPT_DIR}/docker-compose.yml ${SCRIPT_DIR}/cyclonedds_pc2.xml ${SCRIPT_DIR}/start_realsense.sh ${TARGET}:~/g1_pc2_realsense/"
+    echo "  scp ${TAR_PATH} ${SCRIPT_DIR}/docker-compose.yml ${SCRIPT_DIR}/cyclonedds_pc2.xml ${SCRIPT_DIR}/realsense_config.sh ${SCRIPT_DIR}/start_realsense.sh ${TARGET}:~/g1_pc2_realsense/"
     echo "  ssh ${TARGET} 'gunzip -c ~/g1_pc2_realsense/g1-pc2-realsense-arm64.tar.gz | docker load'"
     echo "  # Then on PC2:"
     echo "  ~/g1_pc2_realsense/start_realsense.sh"
