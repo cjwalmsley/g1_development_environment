@@ -41,7 +41,19 @@ docker buildx build --platform linux/arm64 --load -t g1-humble-dev:arm64 -f .dev
 ## Reference Pointers
 
 - **Domain model & ADRs** ([`docs/agents/domain.md`](docs/agents/domain.md)): Read before exploring unfamiliar domain concepts, naming domain terms, or proposing architectural decisions that could conflict with an ADR.
-- **Issue tracker** ([`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md)): Read when querying or mutating GitHub issues, triaging external PRs, or working with wayfinder maps.
-- **Triage labels** ([`docs/agents/triage-labels.md`](docs/agents/triage-labels.md)): Read when applying or interpreting issue triage labels.
 - **Linux host & robot DDS setup** ([`README.md`](README.md)): Read when configuring X11 display forwarding, static IPv4 (`192.168.123.222/24` on `enx6c6e072266fc`), or CycloneDDS robot connectivity (`config/cyclonedds_linux.xml`).
 - **G1 PC2 RealSense D435i** ([`docker/pc2-realsense/README.md`](docker/pc2-realsense/README.md)): Read when building or deploying the onboard `linux/arm64` camera container (`192.168.123.164`), stopping `video_hub_pc4`, or fixing RViz2 TF timestamp drops (`chrony` sync).
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `cjwalmsley/annabell` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
