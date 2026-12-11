@@ -436,6 +436,25 @@ def _save_rgbd_outputs(
     return rgbd_frame_count
 
 
+def _clean_previous_bundle_outputs(
+    out_dir: Path,
+    lidar_dir: Path,
+    rgbd_dir: Path,
+    imu_dir: Path,
+) -> None:
+    """Remove stale bundle artifacts before writing a new extraction."""
+    for directory in (lidar_dir, rgbd_dir):
+        for stale_frame in directory.glob("frame_*.npz"):
+            stale_frame.unlink(missing_ok=True)
+    for stale_file in (
+        lidar_dir / "points_pelvis.npy",
+        lidar_dir / "intensities.npy",
+        imu_dir / "samples.npz",
+        out_dir / "metadata.yaml",
+    ):
+        stale_file.unlink(missing_ok=True)
+
+
 def extract_capture_bundle(
     bag_path: str,
     output_dir: str,
@@ -494,6 +513,7 @@ def extract_capture_bundle(
     lidar_dir.mkdir(parents=True, exist_ok=True)
     rgbd_dir.mkdir(parents=True, exist_ok=True)
     imu_dir.mkdir(parents=True, exist_ok=True)
+    _clean_previous_bundle_outputs(out_dir, lidar_dir, rgbd_dir, imu_dir)
 
     reader, topic_types = _open_bag_reader(bag_dir)
     lidar_points_chunks: List[np.ndarray] = []

@@ -56,20 +56,31 @@ def load_raw_capture(capture_dir: Path | str) -> RawCapture:
 
     rgbd_frames: List[RgbdFrame] = []
     rgbd_dir = root / "rgbd"
-    if rgbd_dir.is_dir():
-        for frame_path in sorted(rgbd_dir.glob("frame_*.npz")):
-            with np.load(frame_path) as data:
-                rgbd_frames.append(
-                    RgbdFrame(
-                        rgb=np.asarray(data["rgb"], dtype=np.uint8),
-                        depth_m=np.asarray(data["depth_m"], dtype=np.float32),
-                        T_pelvis_camera=np.asarray(
-                            data["T_pelvis_camera"], dtype=np.float64
-                        ),
-                        color_stamp_ns=int(data.get("color_stamp_ns", 0)),
-                        depth_stamp_ns=int(data.get("depth_stamp_ns", 0)),
-                    )
+    rgbd_frame_paths = sorted(rgbd_dir.glob("frame_*.npz")) if rgbd_dir.is_dir() else []
+    rgbd_summary = metadata.get("rgbd_summary")
+    if isinstance(rgbd_summary, dict) and rgbd_summary.get("frame_count") is not None:
+        expected_rgbd_count = int(rgbd_summary["frame_count"])
+        if len(rgbd_frame_paths) != expected_rgbd_count:
+            raise ValueError(
+                f"RGB-D frame count mismatch in raw_capture bundle '{root}': "
+                f"metadata.yaml declares rgbd_summary.frame_count={expected_rgbd_count}, "
+                f"but found {len(rgbd_frame_paths)} frame_*.npz files in '{rgbd_dir}'. "
+                "Re-extract the bag into a clean output directory."
+            )
+
+    for frame_path in rgbd_frame_paths:
+        with np.load(frame_path) as data:
+            rgbd_frames.append(
+                RgbdFrame(
+                    rgb=np.asarray(data["rgb"], dtype=np.uint8),
+                    depth_m=np.asarray(data["depth_m"], dtype=np.float32),
+                    T_pelvis_camera=np.asarray(
+                        data["T_pelvis_camera"], dtype=np.float64
+                    ),
+                    color_stamp_ns=int(data.get("color_stamp_ns", 0)),
+                    depth_stamp_ns=int(data.get("depth_stamp_ns", 0)),
                 )
+            )
 
     intrinsics_raw = metadata.get("camera_intrinsics", {})
     color_intrinsics: Optional[CameraIntrinsics] = None

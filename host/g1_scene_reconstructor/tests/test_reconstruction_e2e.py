@@ -1,8 +1,10 @@
 """End-to-end host tests for G1 workstation reconstruction."""
 
 from pathlib import Path
+import shutil
 
 import numpy as np
+import pytest
 from scipy.spatial import cKDTree
 
 from tests.fixtures import create_synthetic_raw_capture
@@ -646,3 +648,28 @@ def test_synthetic_fixture_and_pipeline_work_without_urdf_asset(
     )
     dists, _ = cKDTree(saved_pts).query(shoulder_world)
     assert np.all(dists > 0.01)
+
+
+def test_load_raw_capture_raises_on_stale_extra_rgbd_frames(tmp_path: Path):
+    """Fail fast when rgbd/frame_*.npz exceeds rgbd_summary.frame_count."""
+    from g1_scene_reconstructor.io import load_raw_capture
+
+    capture_dir, _ = create_synthetic_raw_capture(tmp_path / "raw_capture")
+    shutil.copy2(
+        capture_dir / "rgbd" / "frame_0000.npz",
+        capture_dir / "rgbd" / "frame_0001.npz",
+    )
+
+    with pytest.raises(ValueError, match="frame_count"):
+        load_raw_capture(capture_dir)
+
+
+def test_load_raw_capture_raises_on_missing_rgbd_frames(tmp_path: Path):
+    """Fail fast when rgbd/frame_*.npz has fewer files than rgbd_summary.frame_count."""
+    from g1_scene_reconstructor.io import load_raw_capture
+
+    capture_dir, _ = create_synthetic_raw_capture(tmp_path / "raw_capture")
+    (capture_dir / "rgbd" / "frame_0000.npz").unlink()
+
+    with pytest.raises(ValueError, match="frame_count"):
+        load_raw_capture(capture_dir)

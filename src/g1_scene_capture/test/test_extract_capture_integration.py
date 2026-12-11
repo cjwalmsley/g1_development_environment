@@ -136,6 +136,30 @@ def _make_lidar_cloud(frame_id: str, stamp_ns: int, points_xyzi: np.ndarray) -> 
     return msg
 
 
+def _make_lidar_xyz_only_cloud(
+    frame_id: str, stamp_ns: int, points_xyz: np.ndarray
+) -> "PointCloud2":
+    msg = PointCloud2()
+    msg.header.stamp = _stamp_from_ns(stamp_ns)
+    msg.header.frame_id = frame_id
+    msg.height = 1
+    msg.width = len(points_xyz)
+    msg.fields = [
+        PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+        PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+        PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+    ]
+    msg.is_bigendian = False
+    msg.point_step = 12
+    msg.row_step = 12 * len(points_xyz)
+    msg.is_dense = False
+    buf = bytearray()
+    for row in points_xyz:
+        buf.extend(struct.pack("<fff", *row))
+    msg.data = bytes(buf)
+    return msg
+
+
 def _make_livox_mixed_dtype_cloud(
     frame_id: str, stamp_ns: int, points_xyzi: np.ndarray
 ) -> "PointCloud2":
@@ -1095,3 +1119,162 @@ class TestExtractCaptureIntegration:
         with pytest.raises(RuntimeError, match="CameraInfo"):
             extract_main(["--bag", str(bag_dir), "--output", str(out_dir)])
         assert not out_dir.exists()
+
+    def test_reextracting_shorter_bag_removes_stale_rgbd_and_lidar_frames(
+        self, tmp_path
+    ):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_long = tmp_path / "bag_long"
+        bag_short = tmp_path / "bag_short"
+        out_dir = tmp_path / "raw_capture"
+
+        t0 = 1_700_000_000_000_000_000
+        dt = 100_000_000
+
+        tf_static_msg = TFMessage(
+            transforms=[
+                _make_tf("pelvis", "mid360_link", t0),
+                _make_tf("pelvis", "d435_color_optical_frame", t0),
+            ]
+        )
+        color_info = _make_camera_info(
+            "d435_color_optical_frame", t0, 8, 6, 500.0, 500.0, 4.0, 3.0
+        )
+
+        def _build_bag(bag_path, frame_count: int, depth_mm_val: int, lidar_x: float):
+            records = [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                (
+                    "/camera/d435/color/camera_info",
+                    "sensor_msgs/msg/CameraInfo",
+                    color_info,
+                    t0,
+                ),
+            ]
+            bgr = np.zeros((6, 8, 3), dtype=np.uint8)
+            depth_mm = np.zeros((6, 8), dtype=np.uint16)
+            depth_mm[3, 4] = depth_mm_val
+            pts = np.array([[lidar_x, 0.0, 0.0, 10.0]], dtype=np.float32)
+            for idx in range(frame_count):
+                stamp_ns = t0 + idx * dt
+                records.append(
+                    (
+                        "/livox/lidar",
+                        "sensor_msgs/msg/PointCloud2",
+                        _make_lidar_cloud("mid360_link", stamp_ns, pts),
+                        stamp_ns,
+                    )
+                )
+                records.append(
+                    (
+                        "/camera/d435/color/image_raw",
+                        "sensor_msgs/msg/Image",
+                        _make_color_image("d435_color_optical_frame", stamp_ns, bgr),
+                        stamp_ns,
+                    )
+                )
+                records.append(
+                    (
+                        "/camera/d435/aligned_depth_to_color/image_raw",
+                        "sensor_msgs/msg/Image",
+                        _make_depth_image_16uc1(
+                            "d435_color_optical_frame", stamp_ns, depth_mm
+                        ),
+                        stamp_ns,
+                    )
+                )
+            _write_bag(str(bag_path), records)
+
+        _build_bag(bag_long, frame_count=3, depth_mm_val=1500, lidar_x=1.0)
+        _build_bag(bag_short, frame_count=1, depth_mm_val=2250, lidar_x=2.0)
+
+        assert extract_main(["--bag", str(bag_long), "--output", str(out_dir)]) == 0
+        assert sorted(p.name for p in (out_dir / "rgbd").glob("frame_*.npz")) == [
+            "frame_0000.npz",
+            "frame_0001.npz",
+            "frame_0002.npz",
+        ]
+        assert sorted(p.name for p in (out_dir / "lidar").glob("frame_*.npz")) == [
+            "frame_0000.npz",
+            "frame_0001.npz",
+            "frame_0002.npz",
+        ]
+
+        assert extract_main(["--bag", str(bag_short), "--output", str(out_dir)]) == 0
+        assert sorted(p.name for p in (out_dir / "rgbd").glob("frame_*.npz")) == [
+            "frame_0000.npz"
+        ]
+        assert sorted(p.name for p in (out_dir / "lidar").glob("frame_*.npz")) == [
+            "frame_0000.npz"
+        ]
+        meta = yaml.safe_load((out_dir / "metadata.yaml").read_text())
+        assert meta["rgbd_summary"]["frame_count"] == 1
+        assert meta["lidar_summary"]["frame_count"] == 1
+        assert np.load(out_dir / "rgbd" / "frame_0000.npz")["depth_m"][
+            3, 4
+        ] == pytest.approx(2.25, abs=1e-4)
+        np.testing.assert_allclose(
+            np.load(out_dir / "lidar" / "points_pelvis.npy"),
+            [[2.0, 0.0, 0.0]],
+            atol=1e-4,
+        )
+
+    def test_reextracting_bag_without_intensity_removes_stale_intensities(
+        self, tmp_path
+    ):
+        from g1_scene_capture.extract_capture import main as extract_main
+
+        bag_with_intensity = tmp_path / "bag_with_intensity"
+        bag_xyz_only = tmp_path / "bag_xyz_only"
+        out_dir = tmp_path / "raw_capture"
+
+        t0 = 1_700_000_000_000_000_000
+        t1 = t0 + 100_000_000
+        tf_static_msg = TFMessage(transforms=[_make_tf("pelvis", "mid360_link", t0)])
+
+        _write_bag(
+            str(bag_with_intensity),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                (
+                    "/livox/lidar",
+                    "sensor_msgs/msg/PointCloud2",
+                    _make_lidar_cloud(
+                        "mid360_link",
+                        t1,
+                        np.array([[1.0, 0.0, 0.0, 50.0]], dtype=np.float32),
+                    ),
+                    t1,
+                ),
+            ],
+        )
+        _write_bag(
+            str(bag_xyz_only),
+            [
+                ("/tf_static", "tf2_msgs/msg/TFMessage", tf_static_msg, t0),
+                (
+                    "/livox/lidar",
+                    "sensor_msgs/msg/PointCloud2",
+                    _make_lidar_xyz_only_cloud(
+                        "mid360_link",
+                        t1,
+                        np.array([[2.0, 0.0, 0.0]], dtype=np.float32),
+                    ),
+                    t1,
+                ),
+            ],
+        )
+
+        assert (
+            extract_main(
+                ["--bag", str(bag_with_intensity), "--output", str(out_dir)]
+            )
+            == 0
+        )
+        assert (out_dir / "lidar" / "intensities.npy").is_file()
+
+        assert extract_main(["--bag", str(bag_xyz_only), "--output", str(out_dir)]) == 0
+        assert not (out_dir / "lidar" / "intensities.npy").exists()
+        meta = yaml.safe_load((out_dir / "metadata.yaml").read_text())
+        assert meta["lidar_summary"]["has_intensity"] is False
