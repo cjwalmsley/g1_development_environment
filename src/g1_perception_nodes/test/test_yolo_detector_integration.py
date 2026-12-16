@@ -258,6 +258,39 @@ class TestCorePubSubContract:
             assert det.results[0].hypothesis.class_id == "yellow_sponge"
             assert det.results[0].hypothesis.score == pytest.approx(0.92)
 
+    def test_publishes_detection_with_integer_bbox_coordinates(self):
+        stub = _StubDetectorBackend(
+            detections=[
+                ItemDetection(
+                    class_id=0,
+                    item_class="yellow_sponge",
+                    score=0.94,
+                    x1=60,
+                    y1=80,
+                    x2=220,
+                    y2=200,
+                )
+            ]
+        )
+        node = YoloDetectorNode(backend=stub)
+        with _PerceptionTestHarness(node) as harness:
+            harness.image_pub.publish(_make_rgb_image(width=320, height=240))
+            harness.spin_until(
+                lambda: (
+                    len(harness.received_detections) >= 1
+                    and len(harness.received_annotated) >= 1
+                )
+            )
+
+            msg = harness.received_detections[-1]
+            assert len(msg.detections) == 1
+            det = msg.detections[0]
+            assert det.bbox.center.position.x == pytest.approx(140.0)
+            assert det.bbox.center.position.y == pytest.approx(140.0)
+            assert det.bbox.center.theta == pytest.approx(0.0)
+            assert det.bbox.size_x == pytest.approx(160.0)
+            assert det.bbox.size_y == pytest.approx(120.0)
+
     def test_empty_belt_frame_publishes_valid_empty_detection_array(self):
         stub = _StubDetectorBackend(detections=[])
         node = YoloDetectorNode(backend=stub)

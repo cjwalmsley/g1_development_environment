@@ -73,11 +73,11 @@ def _build_detection_array(
     for det in detections:
         det_msg = Detection2D()
         det_msg.header = header
-        det_msg.bbox.center.position.x = 0.5 * (det.x1 + det.x2)
-        det_msg.bbox.center.position.y = 0.5 * (det.y1 + det.y2)
+        det_msg.bbox.center.position.x = float(0.5 * (det.x1 + det.x2))
+        det_msg.bbox.center.position.y = float(0.5 * (det.y1 + det.y2))
         det_msg.bbox.center.theta = 0.0
-        det_msg.bbox.size_x = max(0.0, det.x2 - det.x1)
-        det_msg.bbox.size_y = max(0.0, det.y2 - det.y1)
+        det_msg.bbox.size_x = float(max(0.0, det.x2 - det.x1))
+        det_msg.bbox.size_y = float(max(0.0, det.y2 - det.y1))
 
         hypothesis = ObjectHypothesisWithPose()
         hypothesis.hypothesis.class_id = det.item_class
