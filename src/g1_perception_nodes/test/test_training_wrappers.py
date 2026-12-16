@@ -44,7 +44,16 @@ def _clean_env(bin_dir: Path, extra_env=None) -> dict:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("YOLO_", "SLURM_", "ROCM_", "CUDA_VISIBLE_DEVICES"))
+        if not k.startswith(
+            (
+                "YOLO_",
+                "SLURM_",
+                "ROCM_",
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES",
+            )
+        )
     }
     env["PATH"] = f"{bin_dir}:/usr/local/bin:/usr/bin:/bin"
     if extra_env:
@@ -91,10 +100,13 @@ class TestPortableTrainingWrapper:
         "target,extra_env,expected_device",
         [
             ("cuda", {}, "0"),
+            ("cuda", {"CUDA_VISIBLE_DEVICES": "0,1"}, "0,1"),
             ("rocm", {}, "0"),
+            ("rocm", {"HIP_VISIBLE_DEVICES": "0,1"}, "0,1"),
             ("cpu", {}, "cpu"),
             ("slurm", {"CUDA_VISIBLE_DEVICES": "0,1"}, "0,1"),
             ("slurm", {"SLURM_GPUS_ON_NODE": "4"}, "0,1,2,3"),
+            ("slurm", {"SLURM_GPUS_ON_NODE": "gpu:a100:2"}, "0,1"),
         ],
     )
     def test_consistent_yolo26s_tabletop_args_across_targets(

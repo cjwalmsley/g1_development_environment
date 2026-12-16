@@ -168,28 +168,57 @@ build_device_index_list() {
     echo "${joined}"
 }
 
-resolve_slurm_device() {
-    local visible="${CUDA_VISIBLE_DEVICES:-}"
-    if [[ -n "${visible}" && "${visible}" != "NoDevFiles" ]]; then
-        local IFS=','
-        read -r -a devs <<< "${visible}"
-        local count=0
-        local item
-        for item in "${devs[@]}"; do
-            if [[ -n "${item// /}" ]]; then
-                count=$((count + 1))
-            fi
-        done
-        if [[ "${count}" -ge 1 ]]; then
+count_visible_devices() {
+    local raw="$1"
+    if [[ -z "${raw}" || "${raw}" == "NoDevFiles" ]]; then
+        return 1
+    fi
+    local IFS=','
+    read -r -a devs <<< "${raw}"
+    local count=0
+    local item
+    for item in "${devs[@]}"; do
+        if [[ -n "${item// /}" ]]; then
+            count=$((count + 1))
+        fi
+    done
+    if [[ "${count}" -ge 1 ]]; then
+        echo "${count}"
+        return 0
+    fi
+    return 1
+}
+
+resolve_gpu_device() {
+    local target="$1"
+    local var_name raw_val count
+    for var_name in CUDA_VISIBLE_DEVICES HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES; do
+        raw_val="${!var_name:-}"
+        if count="$(count_visible_devices "${raw_val}")"; then
             build_device_index_list "${count}"
+            return 0
+        fi
+    done
+
+    if [[ "${target}" == "slurm" ]]; then
+        local slurm_gpus="${SLURM_GPUS_ON_NODE:-}"
+        if [[ "${slurm_gpus}" =~ ^[1-9][0-9]*$ ]]; then
+            build_device_index_list "${slurm_gpus}"
+            return 0
+        fi
+        if [[ "${slurm_gpus}" =~ :([1-9][0-9]*)$ ]]; then
+            build_device_index_list "${BASH_REMATCH[1]}"
             return 0
         fi
     fi
 
-    local slurm_gpus="${SLURM_GPUS_ON_NODE:-}"
-    if [[ "${slurm_gpus}" =~ ^[1-9][0-9]*$ ]]; then
-        build_device_index_list "${slurm_gpus}"
-        return 0
+    if [[ "${target}" == "cuda" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+        local smi_count
+        smi_count="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)"
+        if [[ "${smi_count}" -ge 1 ]]; then
+            build_device_index_list "${smi_count}"
+            return 0
+        fi
     fi
 
     echo "0"
@@ -212,8 +241,7 @@ is_nonneg_int "${WORKERS}" || { echo "Error: --workers must be >= 0, got '${WORK
 
 if [[ "${DEVICE}" == "auto" ]]; then
     case "${RESOLVED_TARGET}" in
-        cuda|rocm) RESOLVED_DEVICE="0" ;;
-        slurm) RESOLVED_DEVICE="$(resolve_slurm_device)" ;;
+        cuda|rocm|slurm) RESOLVED_DEVICE="$(resolve_gpu_device "${RESOLVED_TARGET}")" ;;
         cpu) RESOLVED_DEVICE="cpu" ;;
     esac
 else

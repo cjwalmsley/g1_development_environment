@@ -31,12 +31,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 exec "${REPO_DIR}/scripts/train_yolo26.sh" \
     --target slurm \
-    --model "${YOLO_MODEL:-yolo26s.pt}" \
-    --data "${YOLO_DATA:-${REPO_DIR}/config/g1_items_dataset.yaml}" \
-    --epochs "${YOLO_EPOCHS:-100}" \
     --batch "${YOLO_BATCH:-32}" \
-    --imgsz "${YOLO_IMGSZ:-640}" \
     --workers "${YOLO_WORKERS:-${SLURM_CPUS_PER_TASK:-4}}" \
-    --project "${YOLO_PROJECT:-${REPO_DIR}/runs/detect}" \
     --name "${YOLO_NAME:-g1_items_yolo26s_hpc_${SLURM_JOB_ID:-local}}" \
     "$@"

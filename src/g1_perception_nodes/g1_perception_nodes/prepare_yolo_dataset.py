@@ -298,6 +298,13 @@ def _split_negatives(
     return items[val_count:], items[:val_count]
 
 
+def _count_class_frames(
+    records: Sequence[AnnotatedFrame], class_ids: Sequence[int]
+) -> Dict[int, int]:
+    """Count how many frames contain at least one box for each Item Class ID."""
+    return {cid: sum(1 for r in records if cid in r.class_ids) for cid in class_ids}
+
+
 def _split_positives_stratified(
     positives: Sequence[AnnotatedFrame],
     class_ids: Sequence[int],
@@ -308,9 +315,7 @@ def _split_positives_stratified(
     ordered = list(positives)
     rng.shuffle(ordered)
 
-    total_counts = {
-        cid: sum(1 for r in ordered if cid in r.class_ids) for cid in class_ids
-    }
+    total_counts = _count_class_frames(ordered, class_ids)
     singleton_classes = {cid for cid, count in total_counts.items() if count == 1}
 
     train_records: List[AnnotatedFrame] = []
@@ -323,9 +328,7 @@ def _split_positives_stratified(
         else:
             remaining.append(rec)
 
-    train_counts = {
-        cid: sum(1 for r in train_records if cid in r.class_ids) for cid in class_ids
-    }
+    train_counts = _count_class_frames(train_records, class_ids)
     val_counts = {cid: 0 for cid in class_ids}
     target_val = {
         cid: (
@@ -335,9 +338,7 @@ def _split_positives_stratified(
         )
         for cid in class_ids
     }
-    rem_counts = {
-        cid: sum(1 for r in remaining if cid in r.class_ids) for cid in class_ids
-    }
+    rem_counts = _count_class_frames(remaining, class_ids)
 
     while remaining:
         val_needed = {cid: target_val[cid] - val_counts[cid] for cid in class_ids}
@@ -389,10 +390,9 @@ def _summarize_split(
     records: Sequence[AnnotatedFrame], class_map: Mapping[int, str]
 ) -> Dict[str, object]:
     """Compute per-split image, box, and empty-belt negative frame counts."""
-    class_frame_counts = {
-        name: sum(1 for rec in records if cid in rec.class_ids)
-        for cid, name in sorted(class_map.items())
-    }
+    sorted_ids = sorted(class_map.keys())
+    raw_frame_counts = _count_class_frames(records, sorted_ids)
+    class_frame_counts = {class_map[cid]: raw_frame_counts[cid] for cid in sorted_ids}
     class_box_counts = {
         name: sum(sum(1 for box in rec.boxes if box.class_id == cid) for rec in records)
         for cid, name in sorted(class_map.items())

@@ -59,6 +59,20 @@ def _write_bgr_png(path: Path, bgr: np.ndarray) -> None:
         raise RuntimeError(f"Failed to write PNG image: {path}")
 
 
+def _prepare_output(
+    output_dir: Path, prefix: Optional[str], default_prefix: str
+) -> tuple:
+    """Create the output directory and resolve the sanitized filename prefix."""
+    effective_prefix = (
+        _sanitize_prefix(prefix)
+        if prefix is not None and prefix.strip()
+        else _sanitize_prefix(default_prefix)
+    )
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir, effective_prefix
+
+
 def extract_frames_from_npz(
     input_path: Path,
     output_dir: Path,
@@ -71,14 +85,9 @@ def extract_frames_from_npz(
     _validate_stride_and_max(stride, max_frames)
     src_path = Path(input_path)
     npz_files = _resolve_npz_files(src_path)
-
-    effective_prefix = (
-        _sanitize_prefix(prefix)
-        if prefix is not None and prefix.strip()
-        else _default_prefix_for_path(src_path)
+    out_dir, effective_prefix = _prepare_output(
+        output_dir, prefix, _default_prefix_for_path(src_path)
     )
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     written: List[Path] = []
     for idx, npz_file in enumerate(npz_files):
@@ -128,13 +137,7 @@ def extract_frames_from_bag(
 
     from g1_perception_nodes.image_utils import ros_image_to_bgr  # noqa: PLC0415
 
-    effective_prefix = (
-        _sanitize_prefix(prefix)
-        if prefix is not None and prefix.strip()
-        else _sanitize_prefix(src_bag.name)
-    )
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir, effective_prefix = _prepare_output(output_dir, prefix, src_bag.name)
 
     reader = rosbag2_py.SequentialReader()
     reader.open(
@@ -200,13 +203,7 @@ def extract_frames_from_live(
 
     from g1_perception_nodes.image_utils import ros_image_to_bgr  # noqa: PLC0415
 
-    effective_prefix = (
-        _sanitize_prefix(prefix)
-        if prefix is not None and prefix.strip()
-        else "live_capture"
-    )
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir, effective_prefix = _prepare_output(output_dir, prefix, "live_capture")
 
     owns_rclpy = not rclpy.ok()
     if owns_rclpy:
@@ -254,11 +251,43 @@ def extract_frames_from_live(
         raise RuntimeError(
             f"Timed out after {timeout_sec:.2f}s with 0 frames received on '{topic}'"
         )
+    if len(written) < count:
+        print(
+            f"Warning: timed out after {timeout_sec:.2f}s with {len(written)}/{count} "
+            f"frames captured on '{topic}'",
+            file=sys.stderr,
+        )
     return written
 
 
 def _build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for extract_training_frames."""
+    common_parent = argparse.ArgumentParser(add_help=False)
+    common_parent.add_argument(
+        "--output", required=True, help="Destination directory for extracted PNGs"
+    )
+    common_parent.add_argument(
+        "--stride", type=int, default=1, help="Keep every Nth frame (default: 1)"
+    )
+    common_parent.add_argument(
+        "--prefix", default=None, help="Output filename prefix override"
+    )
+
+    topic_parent = argparse.ArgumentParser(add_help=False)
+    topic_parent.add_argument(
+        "--topic",
+        default=DEFAULT_COLOR_TOPIC,
+        help=f"Color image topic (default: {DEFAULT_COLOR_TOPIC})",
+    )
+
+    offline_parent = argparse.ArgumentParser(add_help=False)
+    offline_parent.add_argument(
+        "--max-frames",
+        type=int,
+        default=0,
+        help="Maximum frames to save (0 means unlimited)",
+    )
+
     parser = argparse.ArgumentParser(
         description=(
             "Extract PNG training frames from .npz bundles, ROS 2 bags, or live topics."
@@ -267,67 +296,27 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="source", required=True)
 
     npz_parser = subparsers.add_parser(
-        "npz", help="Extract PNG frames from .npz RGB-D capture bundles."
+        "npz",
+        parents=[common_parent, offline_parent],
+        help="Extract PNG frames from .npz RGB-D capture bundles.",
     )
     npz_parser.add_argument(
         "--input", required=True, help="Bundle directory, rgbd/ directory, or .npz file"
     )
-    npz_parser.add_argument(
-        "--output", required=True, help="Destination directory for extracted PNGs"
-    )
-    npz_parser.add_argument(
-        "--stride", type=int, default=1, help="Keep every Nth frame (default: 1)"
-    )
-    npz_parser.add_argument(
-        "--max-frames",
-        type=int,
-        default=0,
-        help="Maximum frames to save (0 means unlimited)",
-    )
-    npz_parser.add_argument(
-        "--prefix", default=None, help="Output filename prefix override"
-    )
 
     bag_parser = subparsers.add_parser(
-        "bag", help="Extract PNG frames from a recorded ROS 2 bag."
+        "bag",
+        parents=[common_parent, topic_parent, offline_parent],
+        help="Extract PNG frames from a recorded ROS 2 bag.",
     )
     bag_parser.add_argument(
         "--input", required=True, help="Path to ROS 2 bag directory"
     )
-    bag_parser.add_argument(
-        "--output", required=True, help="Destination directory for extracted PNGs"
-    )
-    bag_parser.add_argument(
-        "--topic",
-        default=DEFAULT_COLOR_TOPIC,
-        help=f"Color image topic (default: {DEFAULT_COLOR_TOPIC})",
-    )
-    bag_parser.add_argument(
-        "--stride", type=int, default=1, help="Keep every Nth frame (default: 1)"
-    )
-    bag_parser.add_argument(
-        "--max-frames",
-        type=int,
-        default=0,
-        help="Maximum frames to save (0 means unlimited)",
-    )
-    bag_parser.add_argument(
-        "--prefix", default=None, help="Output filename prefix override"
-    )
 
     live_parser = subparsers.add_parser(
-        "live", help="Capture a burst of PNG frames from a live ROS 2 color topic."
-    )
-    live_parser.add_argument(
-        "--output", required=True, help="Destination directory for extracted PNGs"
-    )
-    live_parser.add_argument(
-        "--topic",
-        default=DEFAULT_COLOR_TOPIC,
-        help=f"Color image topic (default: {DEFAULT_COLOR_TOPIC})",
-    )
-    live_parser.add_argument(
-        "--stride", type=int, default=1, help="Keep every Nth frame (default: 1)"
+        "live",
+        parents=[common_parent, topic_parent],
+        help="Capture a burst of PNG frames from a live ROS 2 color topic.",
     )
     live_parser.add_argument(
         "--count", type=int, default=20, help="Number of frames to save (default: 20)"
@@ -337,9 +326,6 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=30.0,
         help="Capture timeout in seconds (default: 30.0)",
-    )
-    live_parser.add_argument(
-        "--prefix", default=None, help="Output filename prefix override"
     )
 
     return parser
