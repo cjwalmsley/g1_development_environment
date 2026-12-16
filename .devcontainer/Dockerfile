@@ -145,6 +145,13 @@ RUN mkdir -p /opt/livox_ws/src && \
     colcon build --cmake-args -DROS_EDITION=ROS2 -DDISTRO_ROS=humble -DCMAKE_BUILD_TYPE=Release && \
     rm -rf /opt/livox_ws/src/livox_ros_driver2/launch"
 
+# 6d. Install perception message definitions and Python image/OpenCV dependencies
+# (PyTorch and Ultralytics remain isolated in standalone YOLO containers per ADR-0001/ADR-0002)
+RUN apt-get update && apt-get install -y \
+    ros-humble-vision-msgs \
+    python3-opencv \
+    && rm -rf /var/lib/apt/lists/*
+
 # Build the application workspace into the image so the packages are available
 # even when the runtime container only mounts selected workspace directories.
 WORKDIR /opt/g1_ws
