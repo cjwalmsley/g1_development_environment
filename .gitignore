@@ -108,3 +108,12 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 *.egg-info/
+
+# Custom Item YOLO26 datasets, weight binaries, and training run outputs
+datasets/
+runs/
+*.pt
+*.onnx
+*.engine
+slurm-*.out
+slurm-*.err

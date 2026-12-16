@@ -1,0 +1,10 @@
+# Canonical four-Item Class dataset manifest for Unitree G1 tabletop perception
+path: datasets/g1_items/prepared
+train: images/train
+val: images/val
+nc: 4
+names:
+  0: yellow_sponge
+  1: blue_box
+  2: yellow_box
+  3: medicine_bag
