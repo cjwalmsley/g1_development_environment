@@ -168,37 +168,59 @@ build_device_index_list() {
     echo "${joined}"
 }
 
+is_env_set() {
+    local var_name="$1"
+    [[ -n "${!var_name+x}" ]]
+}
+
 count_visible_devices() {
     local raw="$1"
-    if [[ -z "${raw}" || "${raw}" == "NoDevFiles" ]]; then
-        return 1
+    local stripped="${raw//[[:space:]]/}"
+    if [[ -z "${stripped}" || "${stripped}" == "NoDevFiles" ]]; then
+        echo "0"
+        return 0
     fi
     local IFS=','
-    read -r -a devs <<< "${raw}"
+    read -r -a devs <<< "${stripped}"
     local count=0
     local item
     for item in "${devs[@]}"; do
-        if [[ -n "${item// /}" ]]; then
-            count=$((count + 1))
+        if [[ -z "${item}" ]]; then
+            continue
         fi
+        if [[ "${item}" == "NoDevFiles" || "${item}" =~ ^-[0-9]+$ ]]; then
+            break
+        fi
+        count=$((count + 1))
     done
-    if [[ "${count}" -ge 1 ]]; then
-        echo "${count}"
-        return 0
-    fi
-    return 1
+    echo "${count}"
 }
 
 resolve_gpu_device() {
     local target="$1"
     local var_name raw_val count
+    local explicit_disable_var=""
     for var_name in CUDA_VISIBLE_DEVICES HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES; do
-        raw_val="${!var_name:-}"
-        if count="$(count_visible_devices "${raw_val}")"; then
-            build_device_index_list "${count}"
-            return 0
+        if is_env_set "${var_name}"; then
+            raw_val="${!var_name}"
+            count="$(count_visible_devices "${raw_val}")"
+            if [[ "${count}" -ge 1 ]]; then
+                build_device_index_list "${count}"
+                return 0
+            elif [[ -z "${explicit_disable_var}" ]]; then
+                explicit_disable_var="${var_name}"
+            fi
         fi
     done
+
+    if [[ -n "${explicit_disable_var}" ]]; then
+        if [[ "${TARGET}" == "auto" ]]; then
+            echo "cpu"
+            return 0
+        fi
+        echo "Error: --target ${TARGET} requested with --device auto, but ${explicit_disable_var}='${!explicit_disable_var}' hides all GPUs (pass --target cpu or --device cpu to run on CPU)." >&2
+        return 1
+    fi
 
     if [[ "${target}" == "slurm" ]]; then
         local slurm_gpus="${SLURM_GPUS_ON_NODE:-}"
@@ -241,7 +263,9 @@ is_nonneg_int "${WORKERS}" || { echo "Error: --workers must be >= 0, got '${WORK
 
 if [[ "${DEVICE}" == "auto" ]]; then
     case "${RESOLVED_TARGET}" in
-        cuda|rocm|slurm) RESOLVED_DEVICE="$(resolve_gpu_device "${RESOLVED_TARGET}")" ;;
+        cuda|rocm|slurm)
+            RESOLVED_DEVICE="$(resolve_gpu_device "${RESOLVED_TARGET}")" || exit 1
+            ;;
         cpu) RESOLVED_DEVICE="cpu" ;;
     esac
 else

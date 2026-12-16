@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -40,7 +41,14 @@ def _make_yolo_stub(tmp_path: Path):
 
 
 def _clean_env(bin_dir: Path, extra_env=None) -> dict:
-    # Keep minimal PATH for bash coreutils while stripping host GPU tools unless stubbed
+    # Hermetic PATH with only stubbed binaries and minimal POSIX utilities
+    for tool in ("env", "bash", "dirname", "basename", "grep"):
+        dst = bin_dir / tool
+        if not dst.exists():
+            resolved = shutil.which(tool)
+            assert resolved is not None, f"Required POSIX tool '{tool}' not found"
+            dst.symlink_to(resolved)
+
     env = {
         k: v
         for k, v in os.environ.items()
@@ -55,7 +63,7 @@ def _clean_env(bin_dir: Path, extra_env=None) -> dict:
             )
         )
     }
-    env["PATH"] = f"{bin_dir}:/usr/local/bin:/usr/bin:/bin"
+    env["PATH"] = str(bin_dir)
     if extra_env:
         env.update(extra_env)
     return env
@@ -158,6 +166,9 @@ class TestPortableTrainingWrapper:
         if stub_tool is not None:
             _write_stub(bin_dir, stub_tool)
         env = _clean_env(bin_dir, extra_env)
+        if stub_tool is None and not extra_env:
+            assert shutil.which("nvidia-smi", path=env["PATH"]) is None
+            assert shutil.which("rocm-smi", path=env["PATH"]) is None
 
         res = subprocess.run(
             ["bash", str(TRAIN_SH), "--target", "auto"],
@@ -169,6 +180,102 @@ class TestPortableTrainingWrapper:
         assert res.returncode == 0, res.stderr
         kv = _parse_yolo_argv(log_path.read_text(encoding="utf-8").splitlines())
         assert kv["device"] == expected_device
+
+    def test_clean_env_excludes_host_system_bin_directories(self, tmp_path):
+        bin_dir, _ = _make_yolo_stub(tmp_path)
+        env = _clean_env(bin_dir)
+        path_entries = env["PATH"].split(os.pathsep)
+        assert path_entries == [str(bin_dir)]
+        for forbidden in ("/usr/bin", "/usr/local/bin", "/bin"):
+            assert forbidden not in path_entries
+
+    @pytest.mark.parametrize(
+        "target,extra_env",
+        [
+            ("cuda", {"CUDA_VISIBLE_DEVICES": ""}),
+            ("cuda", {"CUDA_VISIBLE_DEVICES": "-1"}),
+            ("cuda", {"CUDA_VISIBLE_DEVICES": "NoDevFiles"}),
+            ("rocm", {"HIP_VISIBLE_DEVICES": ""}),
+            ("rocm", {"ROCR_VISIBLE_DEVICES": "-1"}),
+            (
+                "slurm",
+                {"CUDA_VISIBLE_DEVICES": "NoDevFiles", "SLURM_GPUS_ON_NODE": "2"},
+            ),
+        ],
+    )
+    def test_explicit_gpu_target_fails_fast_when_visibility_env_disables_gpus(
+        self, tmp_path, target, extra_env
+    ):
+        bin_dir, log_path = _make_yolo_stub(tmp_path)
+        if target == "cuda":
+            _write_stub(bin_dir, "nvidia-smi", "echo 'GPU 0: RTX'\n")
+        env = _clean_env(bin_dir, extra_env)
+
+        res = subprocess.run(
+            ["bash", str(TRAIN_SH), "--target", target],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0
+        assert not log_path.exists()
+        stderr_lower = res.stderr.lower()
+        assert "gpu" in stderr_lower or any(
+            k.lower() in stderr_lower for k in extra_env
+        )
+
+    @pytest.mark.parametrize(
+        "stub_tool,extra_env",
+        [
+            ("nvidia-smi", {"CUDA_VISIBLE_DEVICES": ""}),
+            ("nvidia-smi", {"CUDA_VISIBLE_DEVICES": "-1"}),
+            ("rocm-smi", {"HIP_VISIBLE_DEVICES": ""}),
+            (
+                None,
+                {
+                    "SLURM_JOB_ID": "4444",
+                    "CUDA_VISIBLE_DEVICES": "NoDevFiles",
+                    "SLURM_GPUS_ON_NODE": "2",
+                },
+            ),
+        ],
+    )
+    def test_auto_target_falls_back_to_cpu_when_visibility_env_disables_gpus(
+        self, tmp_path, stub_tool, extra_env
+    ):
+        bin_dir, log_path = _make_yolo_stub(tmp_path)
+        if stub_tool is not None:
+            _write_stub(bin_dir, stub_tool)
+        env = _clean_env(bin_dir, extra_env)
+
+        res = subprocess.run(
+            ["bash", str(TRAIN_SH), "--target", "auto"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        kv = _parse_yolo_argv(log_path.read_text(encoding="utf-8").splitlines())
+        assert kv["device"] == "cpu"
+
+    def test_explicit_cpu_device_overrides_gpu_visibility_env_on_gpu_target(
+        self, tmp_path
+    ):
+        bin_dir, log_path = _make_yolo_stub(tmp_path)
+        env = _clean_env(bin_dir, {"CUDA_VISIBLE_DEVICES": ""})
+
+        res = subprocess.run(
+            ["bash", str(TRAIN_SH), "--target", "cuda", "--device", "cpu"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        kv = _parse_yolo_argv(log_path.read_text(encoding="utf-8").splitlines())
+        assert kv["device"] == "cpu"
 
     def test_cli_overrides_env_passthrough_and_dry_run(self, tmp_path):
         bin_dir, log_path = _make_yolo_stub(tmp_path)
@@ -282,3 +389,32 @@ class TestSlurmJobTemplateExecution:
         assert kv["workers"] == "8"
         assert kv["device"] == "0,1"
         assert kv["name"] == "g1_items_yolo26s_hpc_98765"
+
+    def test_slurm_script_caps_workers_at_eight_and_respects_overrides(self, tmp_path):
+        bin_dir, log_path = _make_yolo_stub(tmp_path)
+        base_env = {
+            "YOLO_REPO_DIR": str(REPO_ROOT),
+            "SLURM_JOB_ID": "98765",
+            "CUDA_VISIBLE_DEVICES": "0",
+        }
+
+        cases = [
+            ({"SLURM_CPUS_PER_TASK": "16"}, [], "8"),
+            ({"SLURM_CPUS_PER_TASK": "16", "YOLO_WORKERS": "12"}, [], "12"),
+            ({"SLURM_CPUS_PER_TASK": "16"}, ["--workers", "2"], "2"),
+            ({}, [], "4"),
+        ]
+        for extra_env, extra_args, expected_workers in cases:
+            if log_path.exists():
+                log_path.unlink()
+            env = _clean_env(bin_dir, {**base_env, **extra_env})
+            res = subprocess.run(
+                ["bash", str(SLURM_SCRIPT)] + extra_args,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, res.stderr
+            kv = _parse_yolo_argv(log_path.read_text(encoding="utf-8").splitlines())
+            assert kv["workers"] == expected_workers

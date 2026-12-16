@@ -1,7 +1,7 @@
 """Validate YOLO bounding-box annotations and build stratified train/val splits."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 import math
 from pathlib import Path
@@ -9,7 +9,7 @@ import random
 import re
 import shutil
 import sys
-from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 import cv2
 
@@ -46,6 +46,69 @@ class AnnotatedFrame:
     class_ids: FrozenSet[int]
 
 
+@dataclass(frozen=True)
+class DatasetSourceOptions:
+    """Input directory and label-discovery options for YOLO dataset preparation."""
+
+    input_dir: Path
+    images_dir_override: Optional[Path] = None
+    labels_dir_override: Optional[Path] = None
+    allow_unlabeled_negatives: bool = False
+
+
+@dataclass(frozen=True)
+class DatasetPreparationConfig:
+    """Validated configuration for YOLO dataset validation and splitting."""
+
+    source: DatasetSourceOptions
+    output_dir: Optional[Path] = None
+    manifest_path: Optional[Path] = None
+    val_ratio: float = 0.2
+    seed: int = 42
+    validate_only: bool = False
+    overwrite: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate split configuration invariants when writing outputs."""
+        if not self.validate_only:
+            if self.output_dir is None:
+                raise ValueError("--output is required unless --validate-only is set")
+            if not 0.0 < self.val_ratio < 1.0:
+                raise ValueError(
+                    f"val_ratio must be in (0.0, 1.0), got {self.val_ratio}"
+                )
+
+
+@dataclass(frozen=True)
+class SplitStats:
+    """Per-split frame, box, and empty-belt negative counts."""
+
+    total_frames: int
+    positive_frames: int
+    negative_frames: int
+    class_frame_counts: Dict[str, int]
+    class_box_counts: Dict[str, int]
+
+
+@dataclass(frozen=True)
+class ValidationReport:
+    """Summary returned when running dataset validation only."""
+
+    validated_frames: int
+    summary: SplitStats
+
+
+@dataclass(frozen=True)
+class PreparedDatasetSummary:
+    """Summary written to split_summary.json after generating train/val splits."""
+
+    seed: int
+    val_ratio: float
+    total_frames: int
+    classes: Dict[str, str]
+    splits: Dict[str, SplitStats]
+
+
 def _resolve_default_manifest_path() -> Optional[Path]:
     """Locate config/g1_items_dataset.yaml from cwd or workspace ancestors."""
     candidates = [Path.cwd() / DEFAULT_MANIFEST_RELATIVE_PATH]
@@ -57,28 +120,33 @@ def _resolve_default_manifest_path() -> Optional[Path]:
     return None
 
 
-def _load_effective_class_map(manifest_arg: Optional[str]) -> Dict[int, str]:
+def _load_effective_class_map(manifest_path: Optional[Path]) -> Dict[int, str]:
     """Load Item Class manifest from explicit path, repo config, or canonical defaults."""
-    if manifest_arg is not None:
-        return load_item_class_manifest(Path(manifest_arg))
+    if manifest_path is not None:
+        return load_item_class_manifest(manifest_path)
     discovered = _resolve_default_manifest_path()
     if discovered is not None:
         return load_item_class_manifest(discovered)
     return canonical_item_class_map()
 
 
-def _resolve_input_directories(
-    input_dir: Path,
-    images_dir_arg: Optional[str],
-    labels_dir_arg: Optional[str],
-) -> Tuple[Path, Path]:
+def _resolve_input_directories(source: DatasetSourceOptions) -> Tuple[Path, Path]:
     """Resolve image and label directories supporting flat, split, or explicit paths."""
+    input_dir = Path(source.input_dir)
     if not input_dir.is_dir():
         raise FileNotFoundError(f"Input dataset directory does not exist: {input_dir}")
 
-    if images_dir_arg is not None or labels_dir_arg is not None:
-        images_dir = Path(images_dir_arg) if images_dir_arg else input_dir
-        labels_dir = Path(labels_dir_arg) if labels_dir_arg else input_dir
+    if source.images_dir_override is not None or source.labels_dir_override is not None:
+        images_dir = (
+            Path(source.images_dir_override)
+            if source.images_dir_override is not None
+            else input_dir
+        )
+        labels_dir = (
+            Path(source.labels_dir_override)
+            if source.labels_dir_override is not None
+            else input_dir
+        )
     elif (input_dir / "images").is_dir() and (input_dir / "labels").is_dir():
         images_dir = input_dir / "images"
         labels_dir = input_dir / "labels"
@@ -200,17 +268,11 @@ def _parse_annotation_file(
 
 
 def validate_dataset(
-    input_dir: Path,
+    source: DatasetSourceOptions,
     class_map: Mapping[int, str],
-    *,
-    images_dir_override: Optional[str] = None,
-    labels_dir_override: Optional[str] = None,
-    allow_unlabeled_negatives: bool = False,
 ) -> List[AnnotatedFrame]:
     """Validate images and YOLO annotations, raising ValueError with all errors on failure."""
-    images_dir, labels_dir = _resolve_input_directories(
-        Path(input_dir), images_dir_override, labels_dir_override
-    )
+    images_dir, labels_dir = _resolve_input_directories(source)
     errors: List[str] = []
 
     image_by_stem: Dict[str, Path] = {}
@@ -253,7 +315,7 @@ def validate_dataset(
 
         maybe_label_path: Optional[Path] = label_by_stem.get(stem)
         if maybe_label_path is None:
-            if not allow_unlabeled_negatives:
+            if not source.allow_unlabeled_negatives:
                 errors.append(
                     f"Missing annotation file for image '{image_path.name}' "
                     "(pass --allow-unlabeled-negatives to treat as empty-belt negative)"
@@ -290,12 +352,12 @@ def _split_negatives(
     negatives: Sequence[AnnotatedFrame], val_ratio: float, rng: random.Random
 ) -> Tuple[List[AnnotatedFrame], List[AnnotatedFrame]]:
     """Deterministically split empty-belt negative frames into train and val."""
-    items = list(negatives)
-    rng.shuffle(items)
-    if len(items) <= 1:
-        return items, []
-    val_count = max(1, min(len(items) - 1, round(len(items) * val_ratio)))
-    return items[val_count:], items[:val_count]
+    frames = list(negatives)
+    rng.shuffle(frames)
+    if len(frames) <= 1:
+        return frames, []
+    val_count = max(1, min(len(frames) - 1, round(len(frames) * val_ratio)))
+    return frames[val_count:], frames[:val_count]
 
 
 def _count_class_frames(
@@ -388,7 +450,7 @@ def _split_positives_stratified(
 
 def _summarize_split(
     records: Sequence[AnnotatedFrame], class_map: Mapping[int, str]
-) -> Dict[str, object]:
+) -> SplitStats:
     """Compute per-split image, box, and empty-belt negative frame counts."""
     sorted_ids = sorted(class_map.keys())
     raw_frame_counts = _count_class_frames(records, sorted_ids)
@@ -398,61 +460,41 @@ def _summarize_split(
         for cid, name in sorted(class_map.items())
     }
     negative_frames = sum(1 for rec in records if not rec.boxes)
-    return {
-        "total_frames": len(records),
-        "positive_frames": len(records) - negative_frames,
-        "negative_frames": negative_frames,
-        "class_frame_counts": class_frame_counts,
-        "class_box_counts": class_box_counts,
-    }
+    return SplitStats(
+        total_frames=len(records),
+        positive_frames=len(records) - negative_frames,
+        negative_frames=negative_frames,
+        class_frame_counts=class_frame_counts,
+        class_box_counts=class_box_counts,
+    )
 
 
 def prepare_yolo_dataset(
-    input_dir: Path,
-    *,
-    output_dir: Optional[Path] = None,
-    manifest_path: Optional[str] = None,
-    images_dir_override: Optional[str] = None,
-    labels_dir_override: Optional[str] = None,
-    val_ratio: float = 0.2,
-    seed: int = 42,
-    validate_only: bool = False,
-    allow_unlabeled_negatives: bool = False,
-    overwrite: bool = False,
-) -> Dict[str, object]:
+    config: DatasetPreparationConfig,
+) -> Union[ValidationReport, PreparedDatasetSummary]:
     """Validate annotations and optionally write a stratified YOLO train/val dataset."""
-    class_map = _load_effective_class_map(manifest_path)
-    records = validate_dataset(
-        input_dir,
-        class_map,
-        images_dir_override=images_dir_override,
-        labels_dir_override=labels_dir_override,
-        allow_unlabeled_negatives=allow_unlabeled_negatives,
-    )
+    class_map = _load_effective_class_map(config.manifest_path)
+    records = validate_dataset(config.source, class_map)
 
-    if validate_only:
-        return {
-            "validated_frames": len(records),
-            "summary": _summarize_split(records, class_map),
-        }
+    if config.validate_only:
+        return ValidationReport(
+            validated_frames=len(records),
+            summary=_summarize_split(records, class_map),
+        )
 
-    if output_dir is None:
-        raise ValueError("--output is required unless --validate-only is set")
-    if not 0.0 < val_ratio < 1.0:
-        raise ValueError(f"val_ratio must be in (0.0, 1.0), got {val_ratio}")
-
-    out_root = Path(output_dir)
-    if out_root.exists() and any(out_root.iterdir()) and not overwrite:
+    assert config.output_dir is not None
+    out_root = Path(config.output_dir)
+    if out_root.exists() and any(out_root.iterdir()) and not config.overwrite:
         raise FileExistsError(
             f"Output directory is non-empty: {out_root} (pass --overwrite to replace)"
         )
 
-    rng = random.Random(seed)
+    rng = random.Random(config.seed)
     negatives = [r for r in records if not r.boxes]
     positives = [r for r in records if r.boxes]
-    train_neg, val_neg = _split_negatives(negatives, val_ratio, rng)
+    train_neg, val_neg = _split_negatives(negatives, config.val_ratio, rng)
     train_pos, val_pos = _split_positives_stratified(
-        positives, sorted(class_map.keys()), val_ratio, rng
+        positives, sorted(class_map.keys()), config.val_ratio, rng
     )
 
     train_all = sorted(train_pos + train_neg, key=lambda r: r.stem)
@@ -460,7 +502,7 @@ def prepare_yolo_dataset(
 
     for sub in ("images/train", "images/val", "labels/train", "labels/val"):
         target = out_root / sub
-        if overwrite and target.exists():
+        if config.overwrite and target.exists():
             shutil.rmtree(target)
         target.mkdir(parents=True, exist_ok=True)
 
@@ -476,18 +518,18 @@ def prepare_yolo_dataset(
 
     write_dataset_manifest(out_root / "dataset.yaml", out_root, class_map)
 
-    summary: Dict[str, object] = {
-        "seed": seed,
-        "val_ratio": val_ratio,
-        "total_frames": len(records),
-        "classes": {str(k): v for k, v in sorted(class_map.items())},
-        "splits": {
+    summary = PreparedDatasetSummary(
+        seed=config.seed,
+        val_ratio=config.val_ratio,
+        total_frames=len(records),
+        classes={str(k): v for k, v in sorted(class_map.items())},
+        splits={
             "train": _summarize_split(train_all, class_map),
             "val": _summarize_split(val_all, class_map),
         },
-    }
+    )
     (out_root / "split_summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+        json.dumps(asdict(summary), indent=2) + "\n", encoding="utf-8"
     )
     return summary
 
@@ -550,19 +592,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI entry point for prepare_yolo_dataset."""
     args = _build_parser().parse_args(argv)
     try:
-        result = prepare_yolo_dataset(
-            Path(args.input),
+        config = DatasetPreparationConfig(
+            source=DatasetSourceOptions(
+                input_dir=Path(args.input),
+                images_dir_override=(
+                    Path(args.images_dir) if args.images_dir else None
+                ),
+                labels_dir_override=(
+                    Path(args.labels_dir) if args.labels_dir else None
+                ),
+                allow_unlabeled_negatives=args.allow_unlabeled_negatives,
+            ),
             output_dir=Path(args.output) if args.output else None,
-            manifest_path=args.manifest,
-            images_dir_override=args.images_dir,
-            labels_dir_override=args.labels_dir,
+            manifest_path=Path(args.manifest) if args.manifest else None,
             val_ratio=args.val_ratio,
             seed=args.seed,
             validate_only=args.validate_only,
-            allow_unlabeled_negatives=args.allow_unlabeled_negatives,
             overwrite=args.overwrite,
         )
-        print(json.dumps(result, indent=2))
+        result = prepare_yolo_dataset(config)
+        print(json.dumps(asdict(result), indent=2))
         return 0
     except (FileExistsError, FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

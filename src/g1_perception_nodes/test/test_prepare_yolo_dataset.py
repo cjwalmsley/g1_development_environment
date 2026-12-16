@@ -84,12 +84,15 @@ class TestDatasetValidation:
         assert prepare_main(["--input", str(mismatch_dir), "--validate-only"]) != 0
         assert "classes.txt" in capsys.readouterr().err
 
-    def test_rejects_missing_label_unless_allow_unlabeled_negatives(self, tmp_path):
+    def test_rejects_missing_label_unless_allow_unlabeled_negatives(
+        self, tmp_path, capsys
+    ):
         from g1_perception_nodes.prepare_yolo_dataset import main as prepare_main
 
         raw_dir = tmp_path / "unlabeled"
         _write_dummy_png(raw_dir / "neg_0000.png")
         assert prepare_main(["--input", str(raw_dir), "--validate-only"]) != 0
+        capsys.readouterr()
         assert (
             prepare_main(
                 [
@@ -101,6 +104,19 @@ class TestDatasetValidation:
             )
             == 0
         )
+        report = json.loads(capsys.readouterr().out)
+        assert report["validated_frames"] == 1
+        assert report["summary"]["total_frames"] == 1
+        assert report["summary"]["positive_frames"] == 0
+        assert report["summary"]["negative_frames"] == 1
+        expected_classes = {
+            "yellow_sponge",
+            "blue_box",
+            "yellow_box",
+            "medicine_bag",
+        }
+        assert set(report["summary"]["class_frame_counts"].keys()) == expected_classes
+        assert set(report["summary"]["class_box_counts"].keys()) == expected_classes
 
 
 class TestStratifiedSplitting:

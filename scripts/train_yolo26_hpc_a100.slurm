@@ -32,6 +32,5 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 exec "${REPO_DIR}/scripts/train_yolo26.sh" \
     --target slurm \
     --batch "${YOLO_BATCH:-32}" \
-    --workers "${YOLO_WORKERS:-${SLURM_CPUS_PER_TASK:-4}}" \
     --name "${YOLO_NAME:-g1_items_yolo26s_hpc_${SLURM_JOB_ID:-local}}" \
     "$@"

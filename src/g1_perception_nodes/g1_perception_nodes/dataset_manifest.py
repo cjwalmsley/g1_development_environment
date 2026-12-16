@@ -1,7 +1,7 @@
 """Canonical Item Class dataset manifest loader and writer."""
 
 from pathlib import Path
-from typing import Dict, Mapping
+from typing import Dict, List, Mapping, Tuple
 
 import yaml
 
@@ -13,6 +13,19 @@ DEFAULT_MANIFEST_RELATIVE_PATH = Path("config/g1_items_dataset.yaml")
 def canonical_item_class_map() -> Dict[int, str]:
     """Return the default canonical four-Item Class index-to-name mapping."""
     return {idx: name for idx, name in enumerate(CANONICAL_ITEM_CLASSES)}
+
+
+def _parse_class_id(raw_idx: object) -> int:
+    """Validate and convert a raw YAML class ID into an integer."""
+    try:
+        if isinstance(raw_idx, bool):
+            raise ValueError("Boolean class ID is not allowed")
+        idx = int(raw_idx)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Manifest class ID {raw_idx!r} must be an integer") from exc
+    if str(idx) != str(raw_idx).strip():
+        raise ValueError(f"Manifest class ID {raw_idx!r} must be an integer")
+    return idx
 
 
 def load_item_class_manifest(manifest_path: Path) -> Dict[int, str]:
@@ -29,37 +42,28 @@ def load_item_class_manifest(manifest_path: Path) -> Dict[int, str]:
         raise ValueError(f"Dataset manifest is missing required 'names' field: {path}")
 
     raw_names = raw["names"]
-    parsed: Dict[int, str] = {}
+    entries: List[Tuple[int, object]]
     if isinstance(raw_names, list):
-        for idx, item_name in enumerate(raw_names):
-            if not isinstance(item_name, str) or not item_name.strip():
-                raise ValueError(
-                    f"Manifest class name at index {idx} must be a non-empty string"
-                )
-            parsed[idx] = item_name.strip()
+        entries = list(enumerate(raw_names))
     elif isinstance(raw_names, dict):
-        for raw_idx, item_name in raw_names.items():
-            try:
-                if isinstance(raw_idx, bool):
-                    raise ValueError("Boolean class ID is not allowed")
-                idx = int(raw_idx)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Manifest class ID {raw_idx!r} must be an integer"
-                ) from exc
-            if str(idx) != str(raw_idx).strip():
-                raise ValueError(f"Manifest class ID {raw_idx!r} must be an integer")
-            if not isinstance(item_name, str) or not item_name.strip():
-                raise ValueError(
-                    f"Manifest class name for ID {idx} must be a non-empty string"
-                )
-            if idx in parsed:
-                raise ValueError(f"Duplicate manifest class ID: {idx}")
-            parsed[idx] = item_name.strip()
+        entries = [
+            (_parse_class_id(raw_idx), item_name)
+            for raw_idx, item_name in raw_names.items()
+        ]
     else:
         raise ValueError(
             f"Manifest 'names' must be a mapping or list, got {type(raw_names).__name__}"
         )
+
+    parsed: Dict[int, str] = {}
+    for idx, item_name in entries:
+        if not isinstance(item_name, str) or not item_name.strip():
+            raise ValueError(
+                f"Manifest class name for ID {idx} must be a non-empty string"
+            )
+        if idx in parsed:
+            raise ValueError(f"Duplicate manifest class ID: {idx}")
+        parsed[idx] = item_name.strip()
 
     if not parsed:
         raise ValueError(f"Manifest 'names' must not be empty: {path}")

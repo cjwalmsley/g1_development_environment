@@ -266,6 +266,69 @@ class TestBagFrameExtraction:
             != 0
         )
 
+    def test_extracts_bag_color_topic_ignoring_uninstalled_unrelated_topic_types(
+        self, tmp_path
+    ):
+        from g1_perception_nodes.extract_training_frames import main as extract_main
+
+        bag_dir = tmp_path / "mixed_bag"
+        writer = rosbag2_py.SequentialWriter()
+        writer.open(
+            rosbag2_py.StorageOptions(uri=str(bag_dir), storage_id="sqlite3"),
+            rosbag2_py.ConverterOptions(
+                input_serialization_format="cdr",
+                output_serialization_format="cdr",
+            ),
+        )
+        writer.create_topic(
+            rosbag2_py.TopicMetadata(
+                name="/unitree/custom_uninstalled",
+                type="nonexistent_custom_pkg/msg/FakeTelemetry",
+                serialization_format="cdr",
+            )
+        )
+        writer.create_topic(
+            rosbag2_py.TopicMetadata(
+                name="/camera/d435/color/image_raw",
+                type="sensor_msgs/msg/Image",
+                serialization_format="cdr",
+            )
+        )
+        base_ns = 1_700_000_000_000_000_000
+        writer.write("/unitree/custom_uninstalled", b"\x00\x01\x02\x03", base_ns)
+        for i in range(3):
+            msg = _make_color_msg(20, 12, (180 + i, 40, 15), encoding="rgb8")
+            writer.write(
+                "/camera/d435/color/image_raw",
+                serialize_message(msg),
+                base_ns + (i + 1) * 50_000_000,
+            )
+        del writer
+
+        out_dir = tmp_path / "mixed_frames"
+        rc = extract_main(
+            [
+                "bag",
+                "--input",
+                str(bag_dir),
+                "--output",
+                str(out_dir),
+                "--stride",
+                "2",
+            ]
+        )
+        assert rc == 0
+
+        saved = sorted(out_dir.glob("*.png"))
+        assert [p.name for p in saved] == [
+            "mixed_bag_frame_0000.png",
+            "mixed_bag_frame_0002.png",
+        ]
+        img0 = cv2.imread(str(saved[0]), cv2.IMREAD_COLOR)
+        img2 = cv2.imread(str(saved[1]), cv2.IMREAD_COLOR)
+        assert tuple(img0[0, 0]) == (15, 40, 180)
+        assert tuple(img2[0, 0]) == (15, 40, 182)
+
 
 @pytest.mark.skipif(not _HAS_ROS, reason=_ROS_SKIP_REASON)
 class TestLiveFrameExtraction:
@@ -289,17 +352,20 @@ class TestLiveFrameExtraction:
         executor.add_node(pub_node)
 
         stop_pub = threading.Event()
+        published_count = 0
 
         def _publish_loop():
+            nonlocal published_count
             idx = 0
             while not stop_pub.is_set():
                 if publisher.get_subscription_count() >= 1:
                     publisher.publish(
                         _make_color_msg(
-                            16, 12, (200 + (idx % 20), 60, 25), encoding="rgb8"
+                            16, 12, (10 + (idx % 240), 60, 25), encoding="rgb8"
                         )
                     )
                     idx += 1
+                    published_count = idx
                 executor.spin_once(timeout_sec=0.02)
                 time.sleep(0.03)
 
@@ -317,7 +383,7 @@ class TestLiveFrameExtraction:
                     "--stride",
                     "2",
                     "--count",
-                    "2",
+                    "3",
                     "--timeout",
                     "5.0",
                     "--prefix",
@@ -326,11 +392,18 @@ class TestLiveFrameExtraction:
             )
             assert rc == 0
             saved = sorted(out_dir.glob("*.png"))
-            assert len(saved) == 2
+            assert len(saved) == 3
             assert all(p.name.startswith("belt_burst_frame_") for p in saved)
-            img = cv2.imread(str(saved[0]), cv2.IMREAD_COLOR)
-            assert img.shape == (12, 16, 3)
-            assert tuple(img[0, 0])[:2] == (25, 60)
+            r_vals = []
+            for path in saved:
+                img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                assert img.shape == (12, 16, 3)
+                assert tuple(img[0, 0])[:2] == (25, 60)
+                r_vals.append(int(img[0, 0, 2]))
+            assert r_vals[0] >= 10
+            assert r_vals[1] - r_vals[0] >= 2
+            assert r_vals[2] - r_vals[1] >= 2
+            assert published_count >= 5
 
             # Silent topic should fail cleanly with exit code != 0
             silent_out = tmp_path / "silent_frames"

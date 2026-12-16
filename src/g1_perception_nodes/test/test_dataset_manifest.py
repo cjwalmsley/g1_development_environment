@@ -79,6 +79,8 @@ class TestCanonicalManifestFile:
             {"names": {0: "yellow_sponge", 1: ""}},
             {"names": {0: "yellow_sponge", 1: "yellow_sponge"}},
             {"names": {"bad": "yellow_sponge"}},
+            {"names": ["yellow_sponge", ""]},
+            {"names": ["yellow_sponge", "yellow_sponge"]},
         ],
     )
     def test_load_item_class_manifest_rejects_invalid_schemas(

@@ -147,17 +147,16 @@ def extract_frames_from_bag(
             output_serialization_format="cdr",
         ),
     )
-    topic_types = {
-        meta.name: get_message(meta.type) for meta in reader.get_all_topics_and_types()
-    }
-    if topic not in topic_types:
-        del reader
-        raise RuntimeError(f"Topic '{topic}' not found in bag: {src_bag}")
-
-    msg_cls = topic_types[topic]
-    written: List[Path] = []
-    seen_idx = 0
     try:
+        topic_type_names = {
+            meta.name: meta.type for meta in reader.get_all_topics_and_types()
+        }
+        if topic not in topic_type_names:
+            raise RuntimeError(f"Topic '{topic}' not found in bag: {src_bag}")
+
+        msg_cls = get_message(topic_type_names[topic])
+        written: List[Path] = []
+        seen_idx = 0
         while reader.has_next():
             msg_topic, raw_data, _ = reader.read_next()
             if msg_topic != topic:
