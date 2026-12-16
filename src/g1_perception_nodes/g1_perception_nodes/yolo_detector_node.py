@@ -1,7 +1,6 @@
 """ROS 2 Humble perception node for portable 2D Item detection."""
 
-from dataclasses import dataclass
-import json
+from dataclasses import replace
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence
@@ -18,12 +17,16 @@ from vision_msgs.msg import (
     ObjectHypothesisWithPose,
 )
 
+from g1_perception_nodes.config import (
+    PARAMETER_SPECS,
+    PARAMETER_SPECS_BY_NAME,
+    DetectorConfig,
+)
 from g1_perception_nodes.detector_backend import (
     CANONICAL_ITEM_CLASSES,
     DetectorBackend,
     ItemDetection,
     UltralyticsYoloBackend,
-    resolve_device,
 )
 from g1_perception_nodes.image_utils import (
     bgr_to_ros_image,
@@ -45,41 +48,6 @@ DETECTIONS_RELIABLE_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=10,
 )
-
-
-@dataclass(frozen=True)
-class DetectorConfig:
-    """Validated runtime configuration snapshot for YoloDetectorNode."""
-
-    model_path: str
-    requested_device: str
-    resolved_device: str
-    conf_threshold: float
-    iou_threshold: float
-    imgsz: int
-    max_fps: float
-    publish_annotated_image: bool
-    item_class_override_map: Dict[int, str]
-
-
-def parse_item_class_override(raw: str) -> Dict[int, str]:
-    """Parse optional Item Class name overrides from JSON or comma-separated text."""
-    text = str(raw).strip()
-    if not text:
-        return {}
-    if text.startswith("{"):
-        parsed = json.loads(text)
-        if not isinstance(parsed, dict):
-            raise ValueError("item_class_names JSON override must be an object")
-        return {int(k): str(v).strip() for k, v in parsed.items()}
-    if text.startswith("["):
-        parsed = json.loads(text)
-        if not isinstance(parsed, list):
-            raise ValueError("item_class_names JSON override must be a list")
-        return {idx: str(name).strip() for idx, name in enumerate(parsed)}
-
-    parts = [part.strip() for part in text.split(",") if part.strip()]
-    return {idx: name for idx, name in enumerate(parts)}
 
 
 def resolve_item_class(
@@ -136,33 +104,24 @@ class YoloDetectorNode(Node):
         self._gpu_available_fn = gpu_available_fn
         self._clock_fn = clock_fn
 
-        self.declare_parameter("model_path", "")
-        self.declare_parameter("device", "auto")
-        self.declare_parameter("conf_threshold", 0.50)
-        self.declare_parameter("iou_threshold", 0.45)
-        self.declare_parameter("imgsz", 640)
-        self.declare_parameter("max_fps", 0.0)
-        self.declare_parameter("publish_annotated_image", True)
-        self.declare_parameter("item_class_names", "")
+        for spec in PARAMETER_SPECS:
+            self.declare_parameter(spec.name, spec.default)
 
         self._config_lock = threading.Lock()
-        self._config = self._build_validated_config(
-            model_path=str(self.get_parameter("model_path").value),
-            requested_device=str(self.get_parameter("device").value),
-            conf_threshold=float(self.get_parameter("conf_threshold").value),
-            iou_threshold=float(self.get_parameter("iou_threshold").value),
-            imgsz=int(self.get_parameter("imgsz").value),
-            max_fps=float(self.get_parameter("max_fps").value),
-            publish_annotated_image=bool(
-                self.get_parameter("publish_annotated_image").value
-            ),
-            raw_override=str(self.get_parameter("item_class_names").value),
+        self._config = DetectorConfig.from_values(
+            {
+                spec.name: spec.value_type(self.get_parameter(spec.name).value)
+                for spec in PARAMETER_SPECS
+            }
         )
 
         if backend is not None:
             self._backend = backend
         else:
-            self._backend = UltralyticsYoloBackend(self._config.model_path)
+            self._backend = UltralyticsYoloBackend(
+                self._config.model_path,
+                gpu_available_fn=gpu_available_fn,
+            )
 
         self.add_on_set_parameters_callback(self._on_set_parameters)
 
@@ -192,92 +151,18 @@ class YoloDetectorNode(Node):
         )
         self._worker.start()
 
-    def _build_validated_config(
-        self,
-        *,
-        model_path: str,
-        requested_device: str,
-        conf_threshold: float,
-        iou_threshold: float,
-        imgsz: int,
-        max_fps: float,
-        publish_annotated_image: bool,
-        raw_override: Optional[str] = None,
-        override_map: Optional[Dict[int, str]] = None,
-    ) -> DetectorConfig:
-        """Validate parameter bounds and resolve device and Item Class overrides."""
-        if not 0.0 <= conf_threshold <= 1.0:
-            raise ValueError("conf_threshold must be between 0.0 and 1.0")
-        if not 0.0 <= iou_threshold <= 1.0:
-            raise ValueError("iou_threshold must be between 0.0 and 1.0")
-        if imgsz <= 0:
-            raise ValueError("imgsz must be greater than 0")
-        if max_fps < 0.0:
-            raise ValueError("max_fps must be >= 0.0")
-
-        resolved_override = (
-            parse_item_class_override(raw_override)
-            if raw_override is not None
-            else dict(override_map or {})
-        )
-        resolved_device = resolve_device(
-            requested_device, gpu_available_fn=self._gpu_available_fn
-        )
-        return DetectorConfig(
-            model_path=model_path,
-            requested_device=requested_device,
-            resolved_device=resolved_device,
-            conf_threshold=conf_threshold,
-            iou_threshold=iou_threshold,
-            imgsz=imgsz,
-            max_fps=max_fps,
-            publish_annotated_image=publish_annotated_image,
-            item_class_override_map=resolved_override,
-        )
-
     def _on_set_parameters(
         self, params: List[Parameter]
     ) -> SetParametersResult:
         """Validate and apply runtime parameter updates."""
         current = self._snapshot_config()
-        updates = {
-            "requested_device": current.requested_device,
-            "conf_threshold": current.conf_threshold,
-            "iou_threshold": current.iou_threshold,
-            "imgsz": current.imgsz,
-            "max_fps": current.max_fps,
-            "publish_annotated_image": current.publish_annotated_image,
-        }
-        raw_override: Optional[str] = None
-
+        updates = {}
         try:
             for param in params:
-                if param.name == "model_path":
-                    if str(param.value) != current.model_path:
-                        return SetParametersResult(
-                            successful=False,
-                            reason=(
-                                "model_path cannot be changed at runtime; "
-                                "restart node to swap models"
-                            ),
-                        )
-                elif param.name == "device":
-                    updates["requested_device"] = str(param.value)
-                elif param.name in ("conf_threshold", "iou_threshold", "max_fps"):
-                    updates[param.name] = float(param.value)
-                elif param.name == "imgsz":
-                    updates["imgsz"] = int(param.value)
-                elif param.name == "publish_annotated_image":
-                    updates["publish_annotated_image"] = bool(param.value)
-                elif param.name == "item_class_names":
-                    raw_override = str(param.value)
-
-            new_config = self._build_validated_config(
-                model_path=current.model_path,
-                raw_override=raw_override,
-                override_map=current.item_class_override_map,
-                **updates,
-            )
+                spec = PARAMETER_SPECS_BY_NAME.get(param.name)
+                if spec is not None:
+                    updates[param.name] = spec.value_type(param.value)
+            new_config = current.with_updates(updates)
         except (TypeError, ValueError) as exc:
             return SetParametersResult(successful=False, reason=str(exc))
 
@@ -322,11 +207,7 @@ class YoloDetectorNode(Node):
             try:
                 image_bgr = ros_image_to_bgr(msg)
                 raw_detections = self._backend.detect(
-                    image_bgr,
-                    conf_threshold=config.conf_threshold,
-                    iou_threshold=config.iou_threshold,
-                    imgsz=config.imgsz,
-                    device=config.resolved_device,
+                    image_bgr, config.inference_options()
                 )
             except Exception as exc:  # noqa: BLE001
                 self.get_logger().error(f"Perception inference failed: {exc}")
@@ -339,17 +220,7 @@ class YoloDetectorNode(Node):
                 canonical_name = resolve_item_class(
                     det, config.item_class_override_map
                 )
-                filtered.append(
-                    ItemDetection(
-                        class_id=det.class_id,
-                        item_class=canonical_name,
-                        score=det.score,
-                        x1=det.x1,
-                        y1=det.y1,
-                        x2=det.x2,
-                        y2=det.y2,
-                    )
-                )
+                filtered.append(replace(det, item_class=canonical_name))
 
             detections_msg = _build_detection_array(msg.header, filtered)
             self.detections_publisher.publish(detections_msg)

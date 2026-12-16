@@ -1,5 +1,6 @@
 """Integration tests for YoloDetectorNode and DetectorBackend seams."""
 
+import builtins
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ from vision_msgs.msg import Detection2DArray
 
 from g1_perception_nodes.detector_backend import (
     DetectorBackend,
+    InferenceOptions,
     ItemDetection,
     UltralyticsYoloBackend,
 )
@@ -74,21 +76,17 @@ class _StubDetectorBackend(DetectorBackend):
     def detect(
         self,
         image_bgr: np.ndarray,
-        *,
-        conf_threshold: float,
-        iou_threshold: float,
-        imgsz: int,
-        device: str,
+        options: InferenceOptions,
     ) -> Sequence[ItemDetection]:
         with self._lock:
             call_index = len(self.calls)
             self.calls.append(
                 {
                     "shape": image_bgr.shape,
-                    "conf_threshold": conf_threshold,
-                    "iou_threshold": iou_threshold,
-                    "imgsz": imgsz,
-                    "device": device,
+                    "conf_threshold": options.conf_threshold,
+                    "iou_threshold": options.iou_threshold,
+                    "imgsz": options.imgsz,
+                    "device": options.device,
                 }
             )
             result = list(self._detections)
@@ -167,6 +165,19 @@ class _PerceptionTestHarness:
         while time.monotonic() < deadline:
             self.executor.spin_once(timeout_sec=0.02)
 
+    def __enter__(self) -> "_PerceptionTestHarness":
+        """Match DDS endpoints on context entry and clean up if matching fails."""
+        try:
+            self.wait_for_match()
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        """Close the test harness on context exit."""
+        self.close()
+
     def close(self) -> None:
         """Clean up executor and ROS 2 nodes."""
         self.executor.remove_node(self.node)
@@ -179,14 +190,27 @@ class _PerceptionTestHarness:
 class TestCorePubSubContract:
     """Slice 1: Core pub/sub, header preservation, bbox geometry, lazy import."""
 
-    def test_node_imports_and_runs_without_ultralytics_or_torch(self):
-        stub = _StubDetectorBackend()
+    def test_node_imports_and_runs_without_ultralytics_or_torch(self, monkeypatch):
+        real_import = builtins.__import__
+
+        def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            top = name.split(".", 1)[0]
+            if top in ("torch", "ultralytics"):
+                raise AssertionError(f"Unexpected eager import of {name}")
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", _guarded_import)
+        stub = _StubDetectorBackend(
+            detections=[
+                ItemDetection(0, "yellow_sponge", 0.9, 10.0, 10.0, 30.0, 30.0),
+            ]
+        )
         node = YoloDetectorNode(backend=stub)
-        try:
+        with _PerceptionTestHarness(node) as harness:
+            harness.image_pub.publish(_make_rgb_image())
+            harness.spin_until(lambda: len(harness.received_detections) >= 1)
             assert "ultralytics" not in sys.modules
             assert "torch" not in sys.modules
-        finally:
-            node.destroy_node()
 
     def test_publishes_detection_preserving_header_and_pixel_bbox(self):
         stub = _StubDetectorBackend(
@@ -203,9 +227,7 @@ class TestCorePubSubContract:
             ]
         )
         node = YoloDetectorNode(backend=stub)
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
             img = _make_rgb_image(
                 width=160,
                 height=120,
@@ -235,15 +257,11 @@ class TestCorePubSubContract:
             assert len(det.results) == 1
             assert det.results[0].hypothesis.class_id == "yellow_sponge"
             assert det.results[0].hypothesis.score == pytest.approx(0.92)
-        finally:
-            harness.close()
 
     def test_empty_belt_frame_publishes_valid_empty_detection_array(self):
         stub = _StubDetectorBackend(detections=[])
         node = YoloDetectorNode(backend=stub)
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
             img = _make_rgb_image(
                 stamp_sec=1700000100,
                 stamp_nanosec=987654321,
@@ -257,8 +275,6 @@ class TestCorePubSubContract:
             assert msg.header.stamp.nanosec == 987654321
             assert msg.header.frame_id == "d435_color_optical_frame"
             assert len(msg.detections) == 0
-        finally:
-            harness.close()
 
 
 class TestConfidenceAndItemClassMapping:
@@ -273,9 +289,7 @@ class TestConfidenceAndItemClassMapping:
             ]
         )
         node = YoloDetectorNode(backend=stub)
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
             harness.image_pub.publish(_make_rgb_image())
             harness.spin_until(lambda: len(harness.received_detections) >= 1)
 
@@ -284,8 +298,6 @@ class TestConfidenceAndItemClassMapping:
             scores = [d.results[0].hypothesis.score for d in msg.detections]
             assert classes == ["yellow_sponge", "blue_box"]
             assert scores == pytest.approx([0.85, 0.50])
-        finally:
-            harness.close()
 
     def test_custom_thresholds_and_imgsz_forwarded_and_filtered(self):
         stub = _StubDetectorBackend(
@@ -302,9 +314,7 @@ class TestConfidenceAndItemClassMapping:
                 Parameter("imgsz", value=320),
             ],
         )
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
             harness.image_pub.publish(_make_rgb_image())
             harness.spin_until(lambda: len(harness.received_detections) >= 1)
 
@@ -316,8 +326,6 @@ class TestConfidenceAndItemClassMapping:
             assert [d.results[0].hypothesis.class_id for d in msg.detections] == [
                 "yellow_sponge"
             ]
-        finally:
-            harness.close()
 
     def test_canonical_item_class_fallback_when_backend_omits_name(self):
         stub = _StubDetectorBackend(
@@ -327,9 +335,7 @@ class TestConfidenceAndItemClassMapping:
             ]
         )
         node = YoloDetectorNode(backend=stub)
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
             harness.image_pub.publish(_make_rgb_image())
             harness.spin_until(lambda: len(harness.received_detections) >= 1)
 
@@ -338,15 +344,12 @@ class TestConfidenceAndItemClassMapping:
                 "blue_box",
                 "medicine_bag",
             ]
-        finally:
-            harness.close()
 
     @pytest.mark.parametrize(
         "override_value,expected_first,expected_second",
         [
             ("sponge_a,box_b,box_c,bag_d", "sponge_a", "box_b"),
             ('{"0": "custom_sponge"}', "custom_sponge", "blue_box"),
-            ('["list_sponge", "list_box"]', "list_sponge", "list_box"),
         ],
     )
     def test_item_class_names_override_supports_csv_and_json(
@@ -364,9 +367,7 @@ class TestConfidenceAndItemClassMapping:
                 Parameter("item_class_names", value=override_value),
             ],
         )
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
             harness.image_pub.publish(_make_rgb_image())
             harness.spin_until(lambda: len(harness.received_detections) >= 1)
 
@@ -375,8 +376,18 @@ class TestConfidenceAndItemClassMapping:
                 expected_first,
                 expected_second,
             ]
+
+    def test_item_class_names_override_rejects_json_list(self):
+        stub = _StubDetectorBackend()
+        node = YoloDetectorNode(backend=stub)
+        try:
+            results = node.set_parameters(
+                [Parameter("item_class_names", value='["list_sponge", "list_box"]')]
+            )
+            assert len(results) == 1
+            assert results[0].successful is False
         finally:
-            harness.close()
+            node.destroy_node()
 
 
 class TestAnnotatedImagePublication:
@@ -389,9 +400,7 @@ class TestAnnotatedImagePublication:
             ]
         )
         node = YoloDetectorNode(backend=stub)
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
             src_img = _make_rgb_image(
                 width=160,
                 height=120,
@@ -419,8 +428,6 @@ class TestAnnotatedImagePublication:
             # Expected uniform BGR frame if nothing was drawn would be (30, 20, 10)
             baseline_bgr = np.full((120, 160, 3), (30, 20, 10), dtype=np.uint8)
             assert not np.array_equal(ann_arr, baseline_bgr)
-        finally:
-            harness.close()
 
     def test_publish_annotated_image_false_suppresses_annotated_topic(self):
         stub = _StubDetectorBackend(
@@ -434,17 +441,13 @@ class TestAnnotatedImagePublication:
                 Parameter("publish_annotated_image", value=False),
             ],
         )
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
             harness.image_pub.publish(_make_rgb_image())
             harness.spin_until(lambda: len(harness.received_detections) >= 1)
             harness.spin_for(0.15)
 
             assert len(harness.received_detections) == 1
             assert len(harness.received_annotated) == 0
-        finally:
-            harness.close()
 
     def test_runtime_parameter_toggle_controls_annotated_image_publishing(self):
         stub = _StubDetectorBackend(
@@ -453,10 +456,7 @@ class TestAnnotatedImagePublication:
             ]
         )
         node = YoloDetectorNode(backend=stub)
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
-
+        with _PerceptionTestHarness(node) as harness:
             # Initially enabled
             harness.image_pub.publish(_make_rgb_image(stamp_sec=1))
             harness.spin_until(
@@ -494,8 +494,6 @@ class TestAnnotatedImagePublication:
                 and len(harness.received_annotated) >= 2
             )
             assert harness.received_annotated[-1].header.stamp.sec == 3
-        finally:
-            harness.close()
 
 
 class TestLatestFrameWinsAndThrottling:
@@ -511,30 +509,27 @@ class TestLatestFrameWinsAndThrottling:
         stub.release_first = threading.Event()
 
         node = YoloDetectorNode(backend=stub)
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
+        with _PerceptionTestHarness(node) as harness:
+            try:
+                # Frame 1 enters backend and blocks
+                harness.image_pub.publish(_make_rgb_image(stamp_sec=1))
+                harness.spin_until(lambda: stub.entered_first.is_set())
 
-            # Frame 1 enters backend and blocks
-            harness.image_pub.publish(_make_rgb_image(stamp_sec=1))
-            harness.spin_until(lambda: stub.entered_first.is_set())
+                # Frames 2, 3, 4 arrive while frame 1 is still running inference
+                for sec in (2, 3, 4):
+                    harness.image_pub.publish(_make_rgb_image(stamp_sec=sec))
+                    harness.spin_for(0.03)
 
-            # Frames 2, 3, 4 arrive while frame 1 is still running inference
-            for sec in (2, 3, 4):
-                harness.image_pub.publish(_make_rgb_image(stamp_sec=sec))
-                harness.spin_for(0.03)
+                # Release frame 1; worker should skip 2 & 3 and process 4
+                stub.release_first.set()
+                harness.spin_until(lambda: len(harness.received_detections) >= 2)
+                harness.spin_for(0.10)
 
-            # Release frame 1; worker should skip 2 & 3 and process 4
-            stub.release_first.set()
-            harness.spin_until(lambda: len(harness.received_detections) >= 2)
-            harness.spin_for(0.10)
-
-            stamps = [m.header.stamp.sec for m in harness.received_detections]
-            assert stamps == [1, 4]
-            assert len(stub.calls) == 2
-        finally:
-            stub.release_first.set()
-            harness.close()
+                stamps = [m.header.stamp.sec for m in harness.received_detections]
+                assert stamps == [1, 4]
+                assert len(stub.calls) == 2
+            finally:
+                stub.release_first.set()
 
     def test_max_fps_throttling_skips_frames_within_period(self):
         stub = _StubDetectorBackend(
@@ -548,10 +543,7 @@ class TestLatestFrameWinsAndThrottling:
             clock_fn=lambda: fake_now[0],
             parameter_overrides=[Parameter("max_fps", value=2.0)],
         )
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
-
+        with _PerceptionTestHarness(node) as harness:
             # t=10.0 -> processed
             harness.image_pub.publish(_make_rgb_image(stamp_sec=1))
             harness.spin_until(lambda: len(harness.received_detections) >= 1)
@@ -575,8 +567,6 @@ class TestLatestFrameWinsAndThrottling:
             stamps = [m.header.stamp.sec for m in harness.received_detections]
             assert stamps == [1, 4]
             assert len(stub.calls) == 2
-        finally:
-            harness.close()
 
 
 class TestDeviceResolutionAndLazyUltralyticsAdapter:
@@ -591,30 +581,66 @@ class TestDeviceResolutionAndLazyUltralyticsAdapter:
         ],
     )
     def test_device_resolution(
-        self, requested_device, gpu_available, expected_device, expect_probe
+        self,
+        monkeypatch,
+        requested_device,
+        gpu_available,
+        expected_device,
+        expect_probe,
     ):
         probe_calls = []
+        predict_calls = []
 
         def _gpu_probe():
             probe_calls.append(True)
             return gpu_available
 
-        stub = _StubDetectorBackend()
-        node = YoloDetectorNode(
-            backend=stub,
-            gpu_available_fn=_gpu_probe,
-            parameter_overrides=[Parameter("device", value=requested_device)],
-        )
-        harness = _PerceptionTestHarness(node)
-        try:
-            harness.wait_for_match()
-            harness.image_pub.publish(_make_rgb_image())
-            harness.spin_until(lambda: len(stub.calls) >= 1)
+        class _FakeYolo:
+            def __init__(self, model_path, task="detect"):
+                self.names = {}
 
-            assert stub.calls[-1]["device"] == expected_device
+            def predict(self, **kwargs):
+                predict_calls.append(kwargs)
+                return []
+
+        fake_ultralytics = types.ModuleType("ultralytics")
+        fake_ultralytics.YOLO = _FakeYolo
+        monkeypatch.setitem(sys.modules, "ultralytics", fake_ultralytics)
+
+        # Direct backend seam check
+        backend = UltralyticsYoloBackend(
+            "/models/yolo26s.pt", gpu_available_fn=_gpu_probe
+        )
+        assert probe_calls == []
+        backend.detect(
+            np.zeros((120, 160, 3), dtype=np.uint8),
+            InferenceOptions(
+                conf_threshold=0.50,
+                iou_threshold=0.45,
+                imgsz=640,
+                device=requested_device,
+            ),
+        )
+        assert predict_calls[-1]["device"] == expected_device
+        assert bool(probe_calls) is expect_probe
+
+        # End-to-end YoloDetectorNode seam check with default backend
+        probe_calls.clear()
+        predict_calls.clear()
+        node = YoloDetectorNode(
+            gpu_available_fn=_gpu_probe,
+            parameter_overrides=[
+                Parameter("model_path", value="/models/yolo26s.pt"),
+                Parameter("device", value=requested_device),
+            ],
+        )
+        assert probe_calls == []
+        with _PerceptionTestHarness(node) as harness:
+            harness.image_pub.publish(_make_rgb_image())
+            harness.spin_until(lambda: len(harness.received_detections) >= 1)
+
+            assert predict_calls[-1]["device"] == expected_device
             assert bool(probe_calls) is expect_probe
-        finally:
-            harness.close()
 
     def test_ultralytics_backend_imports_lazily_and_adapts_detections(
         self, monkeypatch
@@ -660,10 +686,12 @@ class TestDeviceResolutionAndLazyUltralyticsAdapter:
         img_bgr = np.zeros((120, 160, 3), dtype=np.uint8)
         detections = backend.detect(
             img_bgr,
-            conf_threshold=0.55,
-            iou_threshold=0.40,
-            imgsz=640,
-            device="0",
+            InferenceOptions(
+                conf_threshold=0.55,
+                iou_threshold=0.40,
+                imgsz=640,
+                device="0",
+            ),
         )
 
         assert created == {"model_path": "/models/yolo26s.pt", "task": "detect"}

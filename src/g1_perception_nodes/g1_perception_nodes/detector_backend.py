@@ -26,6 +26,16 @@ class ItemDetection:
     y2: float
 
 
+@dataclass(frozen=True)
+class InferenceOptions:
+    """Inference options passed from the ROS 2 node to a DetectorBackend."""
+
+    conf_threshold: float
+    iou_threshold: float
+    imgsz: int
+    device: str
+
+
 @runtime_checkable
 class DetectorBackend(Protocol):
     """Injectable detector protocol isolating inference libraries from ROS 2."""
@@ -33,11 +43,7 @@ class DetectorBackend(Protocol):
     def detect(
         self,
         image_bgr: np.ndarray,
-        *,
-        conf_threshold: float,
-        iou_threshold: float,
-        imgsz: int,
-        device: str,
+        options: InferenceOptions,
     ) -> Sequence[ItemDetection]:
         """Run 2D Item detection on a BGR uint8 image."""
 
@@ -67,9 +73,15 @@ def resolve_device(
 class UltralyticsYoloBackend:
     """Lazy-loading Ultralytics YOLO26 detector adapter."""
 
-    def __init__(self, model_path: str) -> None:
-        """Store model path without importing ultralytics or torch."""
+    def __init__(
+        self,
+        model_path: str,
+        *,
+        gpu_available_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Store model path and optional GPU probe without importing ultralytics/torch."""
         self._model_path = model_path
+        self._gpu_available_fn = gpu_available_fn
         self._model = None
 
     def _load_model(self):
@@ -85,20 +97,19 @@ class UltralyticsYoloBackend:
     def detect(
         self,
         image_bgr: np.ndarray,
-        *,
-        conf_threshold: float,
-        iou_threshold: float,
-        imgsz: int,
-        device: str,
+        options: InferenceOptions,
     ) -> Sequence[ItemDetection]:
         """Run YOLO26 inference on image_bgr and return ItemDetection instances."""
         model = self._load_model()
+        resolved_device = resolve_device(
+            options.device, gpu_available_fn=self._gpu_available_fn
+        )
         results = model.predict(
             source=image_bgr,
-            conf=conf_threshold,
-            iou=iou_threshold,
-            imgsz=imgsz,
-            device=device,
+            conf=options.conf_threshold,
+            iou=options.iou_threshold,
+            imgsz=options.imgsz,
+            device=resolved_device,
             verbose=False,
         )
         if not results:
