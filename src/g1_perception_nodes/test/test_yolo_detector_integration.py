@@ -11,7 +11,6 @@ import pytest
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.parameter import Parameter
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from vision_msgs.msg import Detection2DArray
 
@@ -22,20 +21,11 @@ from g1_perception_nodes.detector_backend import (
 )
 from g1_perception_nodes.yolo_detector_node import (
     ANNOTATED_IMAGE_TOPIC,
+    DETECTIONS_RELIABLE_QOS,
     DETECTIONS_TOPIC,
+    IMAGE_BEST_EFFORT_QOS,
     INPUT_IMAGE_TOPIC,
     YoloDetectorNode,
-)
-
-_IMAGE_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.BEST_EFFORT,
-    history=HistoryPolicy.KEEP_LAST,
-    depth=1,
-)
-_DETECTIONS_QOS = QoSProfile(
-    reliability=ReliabilityPolicy.RELIABLE,
-    history=HistoryPolicy.KEEP_LAST,
-    depth=10,
 )
 
 
@@ -118,7 +108,7 @@ class _PerceptionTestHarness:
         self.node = node
         self.helper = rclpy.create_node("test_perception_helper")
         self.image_pub = self.helper.create_publisher(
-            Image, INPUT_IMAGE_TOPIC, _IMAGE_QOS
+            Image, INPUT_IMAGE_TOPIC, IMAGE_BEST_EFFORT_QOS
         )
         self.received_detections: list[Detection2DArray] = []
         self.received_annotated: list[Image] = []
@@ -128,13 +118,13 @@ class _PerceptionTestHarness:
             Detection2DArray,
             DETECTIONS_TOPIC,
             self._detections_cb,
-            _DETECTIONS_QOS,
+            DETECTIONS_RELIABLE_QOS,
         )
         self.annotated_sub = self.helper.create_subscription(
             Image,
             ANNOTATED_IMAGE_TOPIC,
             self._annotated_cb,
-            _IMAGE_QOS,
+            IMAGE_BEST_EFFORT_QOS,
         )
 
         self.executor = SingleThreadedExecutor()
@@ -626,7 +616,7 @@ class TestDeviceResolutionAndLazyUltralyticsAdapter:
         finally:
             harness.close()
 
-    def test_ultralytics_backend_imports_lazily_and_adapts_predictions(
+    def test_ultralytics_backend_imports_lazily_and_adapts_detections(
         self, monkeypatch
     ):
         backend = UltralyticsYoloBackend("/models/yolo26s.pt")

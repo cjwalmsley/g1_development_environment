@@ -1,9 +1,10 @@
 """ROS 2 Humble perception node for portable 2D Item detection."""
 
+from dataclasses import dataclass
 import json
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence
 
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
@@ -34,16 +35,31 @@ INPUT_IMAGE_TOPIC = "/camera/d435/color/image_raw"
 DETECTIONS_TOPIC = "/perception/detections"
 ANNOTATED_IMAGE_TOPIC = "/perception/annotated_image"
 
-_IMAGE_BEST_EFFORT_QOS = QoSProfile(
+IMAGE_BEST_EFFORT_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
 )
-_DETECTIONS_RELIABLE_QOS = QoSProfile(
+DETECTIONS_RELIABLE_QOS = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST,
     depth=10,
 )
+
+
+@dataclass(frozen=True)
+class DetectorConfig:
+    """Validated runtime configuration snapshot for YoloDetectorNode."""
+
+    model_path: str
+    requested_device: str
+    resolved_device: str
+    conf_threshold: float
+    iou_threshold: float
+    imgsz: int
+    max_fps: float
+    publish_annotated_image: bool
+    item_class_override_map: Dict[int, str]
 
 
 def parse_item_class_override(raw: str) -> Dict[int, str]:
@@ -130,35 +146,37 @@ class YoloDetectorNode(Node):
         self.declare_parameter("item_class_names", "")
 
         self._config_lock = threading.Lock()
-        self._model_path = ""
-        self._requested_device = "auto"
-        self._resolved_device = "cpu"
-        self._conf_threshold = 0.50
-        self._iou_threshold = 0.45
-        self._imgsz = 640
-        self._max_fps = 0.0
-        self._publish_annotated_image = True
-        self._item_class_override_map: Dict[int, str] = {}
-        self._refresh_config_from_params()
+        self._config = self._build_validated_config(
+            model_path=str(self.get_parameter("model_path").value),
+            requested_device=str(self.get_parameter("device").value),
+            conf_threshold=float(self.get_parameter("conf_threshold").value),
+            iou_threshold=float(self.get_parameter("iou_threshold").value),
+            imgsz=int(self.get_parameter("imgsz").value),
+            max_fps=float(self.get_parameter("max_fps").value),
+            publish_annotated_image=bool(
+                self.get_parameter("publish_annotated_image").value
+            ),
+            raw_override=str(self.get_parameter("item_class_names").value),
+        )
 
         if backend is not None:
             self._backend = backend
         else:
-            self._backend = UltralyticsYoloBackend(self._model_path)
+            self._backend = UltralyticsYoloBackend(self._config.model_path)
 
         self.add_on_set_parameters_callback(self._on_set_parameters)
 
         self.detections_publisher = self.create_publisher(
-            Detection2DArray, DETECTIONS_TOPIC, _DETECTIONS_RELIABLE_QOS
+            Detection2DArray, DETECTIONS_TOPIC, DETECTIONS_RELIABLE_QOS
         )
         self.annotated_publisher = self.create_publisher(
-            Image, ANNOTATED_IMAGE_TOPIC, _IMAGE_BEST_EFFORT_QOS
+            Image, ANNOTATED_IMAGE_TOPIC, IMAGE_BEST_EFFORT_QOS
         )
         self.image_subscription = self.create_subscription(
             Image,
             INPUT_IMAGE_TOPIC,
             self._image_callback,
-            _IMAGE_BEST_EFFORT_QOS,
+            IMAGE_BEST_EFFORT_QOS,
         )
 
         self._frame_lock = threading.Lock()
@@ -174,50 +192,68 @@ class YoloDetectorNode(Node):
         )
         self._worker.start()
 
-    def _refresh_config_from_params(self) -> None:
-        """Read all declared parameters into thread-safe attributes."""
-        model_path = str(self.get_parameter("model_path").value)
-        requested_device = str(self.get_parameter("device").value)
-        conf_threshold = float(self.get_parameter("conf_threshold").value)
-        iou_threshold = float(self.get_parameter("iou_threshold").value)
-        imgsz = int(self.get_parameter("imgsz").value)
-        max_fps = float(self.get_parameter("max_fps").value)
-        publish_annotated = bool(self.get_parameter("publish_annotated_image").value)
-        raw_override = str(self.get_parameter("item_class_names").value)
-        override_map = parse_item_class_override(raw_override)
+    def _build_validated_config(
+        self,
+        *,
+        model_path: str,
+        requested_device: str,
+        conf_threshold: float,
+        iou_threshold: float,
+        imgsz: int,
+        max_fps: float,
+        publish_annotated_image: bool,
+        raw_override: Optional[str] = None,
+        override_map: Optional[Dict[int, str]] = None,
+    ) -> DetectorConfig:
+        """Validate parameter bounds and resolve device and Item Class overrides."""
+        if not 0.0 <= conf_threshold <= 1.0:
+            raise ValueError("conf_threshold must be between 0.0 and 1.0")
+        if not 0.0 <= iou_threshold <= 1.0:
+            raise ValueError("iou_threshold must be between 0.0 and 1.0")
+        if imgsz <= 0:
+            raise ValueError("imgsz must be greater than 0")
+        if max_fps < 0.0:
+            raise ValueError("max_fps must be >= 0.0")
+
+        resolved_override = (
+            parse_item_class_override(raw_override)
+            if raw_override is not None
+            else dict(override_map or {})
+        )
         resolved_device = resolve_device(
             requested_device, gpu_available_fn=self._gpu_available_fn
         )
-
-        with self._config_lock:
-            self._model_path = model_path
-            self._requested_device = requested_device
-            self._resolved_device = resolved_device
-            self._conf_threshold = conf_threshold
-            self._iou_threshold = iou_threshold
-            self._imgsz = imgsz
-            self._max_fps = max_fps
-            self._publish_annotated_image = publish_annotated
-            self._item_class_override_map = override_map
+        return DetectorConfig(
+            model_path=model_path,
+            requested_device=requested_device,
+            resolved_device=resolved_device,
+            conf_threshold=conf_threshold,
+            iou_threshold=iou_threshold,
+            imgsz=imgsz,
+            max_fps=max_fps,
+            publish_annotated_image=publish_annotated_image,
+            item_class_override_map=resolved_override,
+        )
 
     def _on_set_parameters(
         self, params: List[Parameter]
     ) -> SetParametersResult:
         """Validate and apply runtime parameter updates."""
-        with self._config_lock:
-            model_path = self._model_path
-            requested_device = self._requested_device
-            conf_threshold = self._conf_threshold
-            iou_threshold = self._iou_threshold
-            imgsz = self._imgsz
-            max_fps = self._max_fps
-            publish_annotated = self._publish_annotated_image
-            override_map = dict(self._item_class_override_map)
+        current = self._snapshot_config()
+        updates = {
+            "requested_device": current.requested_device,
+            "conf_threshold": current.conf_threshold,
+            "iou_threshold": current.iou_threshold,
+            "imgsz": current.imgsz,
+            "max_fps": current.max_fps,
+            "publish_annotated_image": current.publish_annotated_image,
+        }
+        raw_override: Optional[str] = None
 
         try:
             for param in params:
                 if param.name == "model_path":
-                    if str(param.value) != model_path:
+                    if str(param.value) != current.model_path:
                         return SetParametersResult(
                             successful=False,
                             reason=(
@@ -226,71 +262,33 @@ class YoloDetectorNode(Node):
                             ),
                         )
                 elif param.name == "device":
-                    requested_device = str(param.value)
-                elif param.name == "conf_threshold":
-                    conf_threshold = float(param.value)
-                    if not 0.0 <= conf_threshold <= 1.0:
-                        return SetParametersResult(
-                            successful=False,
-                            reason="conf_threshold must be between 0.0 and 1.0",
-                        )
-                elif param.name == "iou_threshold":
-                    iou_threshold = float(param.value)
-                    if not 0.0 <= iou_threshold <= 1.0:
-                        return SetParametersResult(
-                            successful=False,
-                            reason="iou_threshold must be between 0.0 and 1.0",
-                        )
+                    updates["requested_device"] = str(param.value)
+                elif param.name in ("conf_threshold", "iou_threshold", "max_fps"):
+                    updates[param.name] = float(param.value)
                 elif param.name == "imgsz":
-                    imgsz = int(param.value)
-                    if imgsz <= 0:
-                        return SetParametersResult(
-                            successful=False,
-                            reason="imgsz must be greater than 0",
-                        )
-                elif param.name == "max_fps":
-                    max_fps = float(param.value)
-                    if max_fps < 0.0:
-                        return SetParametersResult(
-                            successful=False,
-                            reason="max_fps must be >= 0.0",
-                        )
+                    updates["imgsz"] = int(param.value)
                 elif param.name == "publish_annotated_image":
-                    publish_annotated = bool(param.value)
+                    updates["publish_annotated_image"] = bool(param.value)
                 elif param.name == "item_class_names":
-                    override_map = parse_item_class_override(str(param.value))
+                    raw_override = str(param.value)
+
+            new_config = self._build_validated_config(
+                model_path=current.model_path,
+                raw_override=raw_override,
+                override_map=current.item_class_override_map,
+                **updates,
+            )
         except (TypeError, ValueError) as exc:
             return SetParametersResult(successful=False, reason=str(exc))
 
-        resolved_device = resolve_device(
-            requested_device, gpu_available_fn=self._gpu_available_fn
-        )
         with self._config_lock:
-            self._model_path = model_path
-            self._requested_device = requested_device
-            self._resolved_device = resolved_device
-            self._conf_threshold = conf_threshold
-            self._iou_threshold = iou_threshold
-            self._imgsz = imgsz
-            self._max_fps = max_fps
-            self._publish_annotated_image = publish_annotated
-            self._item_class_override_map = override_map
+            self._config = new_config
         return SetParametersResult(successful=True)
 
-    def _snapshot_config(
-        self,
-    ) -> Tuple[str, float, float, int, float, bool, Dict[int, str]]:
+    def _snapshot_config(self) -> DetectorConfig:
         """Capture a consistent snapshot of runtime inference parameters."""
         with self._config_lock:
-            return (
-                self._resolved_device,
-                self._conf_threshold,
-                self._iou_threshold,
-                self._imgsz,
-                self._max_fps,
-                self._publish_annotated_image,
-                dict(self._item_class_override_map),
-            )
+            return self._config
 
     def _image_callback(self, msg: Image) -> None:
         """Store only the latest incoming frame for the worker thread."""
@@ -313,19 +311,11 @@ class YoloDetectorNode(Node):
             if msg is None:
                 continue
 
-            (
-                device,
-                conf_threshold,
-                iou_threshold,
-                imgsz,
-                max_fps,
-                publish_annotated,
-                override_map,
-            ) = self._snapshot_config()
+            config = self._snapshot_config()
 
             now = self._clock_fn()
-            if max_fps > 0.0 and self._last_processed_time is not None:
-                if (now - self._last_processed_time) < (1.0 / max_fps):
+            if config.max_fps > 0.0 and self._last_processed_time is not None:
+                if (now - self._last_processed_time) < (1.0 / config.max_fps):
                     continue
             self._last_processed_time = now
 
@@ -333,10 +323,10 @@ class YoloDetectorNode(Node):
                 image_bgr = ros_image_to_bgr(msg)
                 raw_detections = self._backend.detect(
                     image_bgr,
-                    conf_threshold=conf_threshold,
-                    iou_threshold=iou_threshold,
-                    imgsz=imgsz,
-                    device=device,
+                    conf_threshold=config.conf_threshold,
+                    iou_threshold=config.iou_threshold,
+                    imgsz=config.imgsz,
+                    device=config.resolved_device,
                 )
             except Exception as exc:  # noqa: BLE001
                 self.get_logger().error(f"Perception inference failed: {exc}")
@@ -344,9 +334,11 @@ class YoloDetectorNode(Node):
 
             filtered: List[ItemDetection] = []
             for det in raw_detections:
-                if det.score < conf_threshold:
+                if det.score < config.conf_threshold:
                     continue
-                canonical_name = resolve_item_class(det, override_map)
+                canonical_name = resolve_item_class(
+                    det, config.item_class_override_map
+                )
                 filtered.append(
                     ItemDetection(
                         class_id=det.class_id,
@@ -362,7 +354,7 @@ class YoloDetectorNode(Node):
             detections_msg = _build_detection_array(msg.header, filtered)
             self.detections_publisher.publish(detections_msg)
 
-            if publish_annotated:
+            if config.publish_annotated_image:
                 annotated_bgr = draw_detections(image_bgr, filtered)
                 annotated_msg = bgr_to_ros_image(annotated_bgr, msg.header)
                 self.annotated_publisher.publish(annotated_msg)
