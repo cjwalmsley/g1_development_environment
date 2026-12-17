@@ -1,0 +1,86 @@
+# Portable linux/amd64 ROS 2 Humble YOLO26 workstation container (cpu, cuda, rocm)
+# Per ADR-0001 (Ultralytics YOLO26 under AGPL-3.0) and ADR-0002 (standalone container).
+ARG BASE_IMAGE=ros:humble-ros-base
+FROM ${BASE_IMAGE} AS ros-base
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ros-humble-rmw-cyclonedds-cpp \
+    ros-humble-rosbag2 \
+    ros-humble-rosbag2-storage-default-plugins \
+    iproute2 \
+    iputils-ping \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY config/cyclonedds_linux.xml /etc/cyclonedds/cyclonedds_linux.xml
+
+ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+ENV HOME=/tmp
+ENV ROS_LOG_DIR=/tmp
+
+FROM ros-base AS workstation
+
+ARG TORCH_VARIANT=cpu
+ARG CPU_INDEX_URL=https://download.pytorch.org/whl/cpu
+ARG CUDA_INDEX_URL=https://download.pytorch.org/whl/cu124
+ARG ROCM_INDEX_URL=https://download.pytorch.org/whl/rocm6.4
+ARG ULTRALYTICS_SPEC="ultralytics>=8.4.0,<8.5.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ros-humble-vision-msgs \
+    python3-pip \
+    python3-colcon-common-extensions \
+    python3-yaml \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    case "${TORCH_VARIANT}" in \
+        cpu) \
+            TORCH_INDEX_URL="${CPU_INDEX_URL}"; \
+            ORT_PKG="onnxruntime"; \
+            ;; \
+        cuda) \
+            TORCH_INDEX_URL="${CUDA_INDEX_URL}"; \
+            ORT_PKG="onnxruntime-gpu"; \
+            ;; \
+        rocm) \
+            TORCH_INDEX_URL="${ROCM_INDEX_URL}"; \
+            ORT_PKG="onnxruntime"; \
+            ;; \
+        *) \
+            echo "Unsupported TORCH_VARIANT='${TORCH_VARIANT}' (expected cpu, cuda, or rocm)" >&2; \
+            exit 1; \
+            ;; \
+    esac; \
+    pip3 install --no-cache-dir --index-url "${TORCH_INDEX_URL}" torch torchvision; \
+    pip3 install --no-cache-dir "${ULTRALYTICS_SPEC}" "numpy>=1.23.0,<2" "packaging>=24.0" "${ORT_PKG}"
+
+WORKDIR /opt/g1_perception_ws
+COPY src/g1_perception_nodes /opt/g1_perception_ws/src/g1_perception_nodes
+RUN /bin/bash -c "source /opt/ros/humble/setup.bash && \
+    colcon build --packages-select g1_perception_nodes"
+
+COPY docker/pc2-yolo/yolo_config.sh /usr/local/lib/yolo_config.sh
+COPY docker/pc2-yolo/entrypoint.sh /usr/local/bin/yolo-entrypoint.sh
+RUN chmod +x /usr/local/lib/yolo_config.sh /usr/local/bin/yolo-entrypoint.sh && \
+    mkdir -p /models
+
+ENV YOLO_CONFIG_DIR=/tmp/Ultralytics
+ENV YOLO_MODELS_DIR=/models
+ENV YOLO_MODEL_PATH=/models/best.pt
+ENV YOLO_DEVICE=auto
+ENV YOLO_CONF_THRESHOLD=0.50
+ENV YOLO_IOU_THRESHOLD=0.45
+ENV YOLO_IMGSZ=640
+ENV YOLO_MAX_FPS=0.0
+ENV YOLO_PUBLISH_ANNOTATED_IMAGE=true
+ENV YOLO_ITEM_CLASS_NAMES=
+ENV G1_YOLO_TORCH_VARIANT=${TORCH_VARIANT}
+
+ENTRYPOINT ["/usr/local/bin/yolo-entrypoint.sh"]

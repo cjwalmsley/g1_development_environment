@@ -1,0 +1,114 @@
+x-yolo-workstation-env: &yolo-workstation-env
+  HOME: /tmp
+  ROS_LOG_DIR: /tmp
+  RMW_IMPLEMENTATION: rmw_cyclonedds_cpp
+  YOLO_CONFIG_DIR: /tmp/Ultralytics
+  ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY:-1}
+  CYCLONEDDS_URI: ${CYCLONEDDS_URI:-}
+  YOLO_MODELS_DIR: /models
+  YOLO_MODEL_PATH: ${YOLO_MODEL_PATH:-/models/best.pt}
+  YOLO_DEVICE: ${YOLO_DEVICE:-auto}
+  YOLO_CONF_THRESHOLD: ${YOLO_CONF_THRESHOLD:-0.50}
+  YOLO_IOU_THRESHOLD: ${YOLO_IOU_THRESHOLD:-0.45}
+  YOLO_IMGSZ: ${YOLO_IMGSZ:-640}
+  YOLO_MAX_FPS: ${YOLO_MAX_FPS:-0.0}
+  YOLO_PUBLISH_ANNOTATED_IMAGE: ${YOLO_PUBLISH_ANNOTATED_IMAGE:-true}
+  YOLO_ITEM_CLASS_NAMES: ${YOLO_ITEM_CLASS_NAMES:-}
+
+x-yolo-workstation-base: &yolo-workstation-base
+  platform: linux/amd64
+  network_mode: host
+  ipc: host
+  restart: "no"
+  environment: *yolo-workstation-env
+  volumes:
+    - ${YOLO_HOST_MODELS_DIR:-../../models}:/models:ro
+    - ${CYCLONEDDS_CONFIG:-../../config/cyclonedds_linux.xml}:/etc/cyclonedds/cyclonedds_linux.xml:ro
+
+services:
+  g1-yolo-cpu:
+    <<: *yolo-workstation-base
+    profiles: ["cpu"]
+    build:
+      context: ../..
+      dockerfile: docker/pc2-yolo/Dockerfile.workstation
+      args:
+        TORCH_VARIANT: cpu
+    image: g1-yolo-workstation:cpu
+    container_name: g1_yolo_workstation_cpu
+
+  g1-yolo-cuda:
+    <<: *yolo-workstation-base
+    profiles: ["cuda"]
+    build:
+      context: ../..
+      dockerfile: docker/pc2-yolo/Dockerfile.workstation
+      args:
+        TORCH_VARIANT: cuda
+    image: g1-yolo-workstation:cuda
+    container_name: g1_yolo_workstation_cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  g1-yolo-rocm:
+    <<: *yolo-workstation-base
+    profiles: ["rocm"]
+    build:
+      context: ../..
+      dockerfile: docker/pc2-yolo/Dockerfile.workstation
+      args:
+        TORCH_VARIANT: rocm
+    image: g1-yolo-workstation:rocm
+    container_name: g1_yolo_workstation_rocm
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - "${ROCM_RENDER_GID:-44}"
+    security_opt:
+      - seccomp=unconfined
+    environment:
+      <<: *yolo-workstation-env
+      HSA_OVERRIDE_GFX_VERSION: null
+
+  rosbag-replay:
+    profiles: ["replay"]
+    platform: linux/amd64
+    build:
+      context: ../..
+      dockerfile: docker/pc2-yolo/Dockerfile.workstation
+      target: ros-base
+    image: ${YOLO_REPLAY_IMAGE:-g1-yolo-rosbag-replay:humble}
+    container_name: g1_yolo_rosbag_replay
+    network_mode: host
+    ipc: host
+    restart: "no"
+    environment:
+      HOME: /tmp
+      ROS_LOG_DIR: /tmp
+      RMW_IMPLEMENTATION: rmw_cyclonedds_cpp
+      ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY:-1}
+    volumes:
+      - ${ROSBAG_DIR:-../../captures/lab_belt/bags/item_yellow_sponge_20261210_160727}:/bag:ro
+    command:
+      - ros2
+      - bag
+      - play
+      - /bag
+      - --loop
+      - --clock
+      - --disable-keyboard-controls
+      - --rate
+      - ${ROSBAG_RATE:-1.0}
+      - --topics
+      - /camera/d435/color/image_raw
+      - /camera/d435/color/camera_info
+      - /tf
+      - /tf_static
+      - /joint_states

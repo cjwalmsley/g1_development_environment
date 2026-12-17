@@ -1,0 +1,8 @@
+*
+!src/g1_perception_nodes
+!docker/pc2-yolo/entrypoint.sh
+!docker/pc2-yolo/yolo_config.sh
+!config/cyclonedds_linux.xml
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
