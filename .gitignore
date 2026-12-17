@@ -73,6 +73,7 @@ install/
 .rviz2/persistent_settings
 /.config/ros.org/rqt_gui.ini
 docker/pc2-realsense/*.tar*
+docker/pc2-yolo/*.tar*
 .config/QtProject.conf
 
 # Host simulation virtual environments

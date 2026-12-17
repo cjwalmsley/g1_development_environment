@@ -1,0 +1,10 @@
+*
+!src/g1_perception_nodes
+!docker/pc2-yolo/entrypoint.sh
+!docker/pc2-yolo/yolo_config.sh
+!docker/pc2-yolo/yolo_export_engine.sh
+!docker/pc2-yolo/jetson_numpy_compat.py
+!docker/pc2-yolo/cyclonedds_pc2.xml
+**/__pycache__
+**/*.pyc
+**/.pytest_cache

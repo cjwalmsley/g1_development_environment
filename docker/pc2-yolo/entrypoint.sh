@@ -2,6 +2,7 @@
 set -euo pipefail
 
 for setup_file in \
+    /opt/ros/humble/install/setup.bash \
     /opt/ros/humble/setup.bash \
     /opt/g1_perception_ws/install/setup.bash \
     /workspace/install/setup.bash; do

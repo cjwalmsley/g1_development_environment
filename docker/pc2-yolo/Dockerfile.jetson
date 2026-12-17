@@ -1,0 +1,98 @@
+# Standalone linux/arm64 JetPack 5.1.1 (L4T R35.3.1) GPU-accelerated YOLO26 container for Unitree G1 PC2.
+# Per ADR-0001 (Ultralytics YOLO26 under AGPL-3.0) and ADR-0002 (standalone container).
+ARG BASE_IMAGE=dustynv/ros:humble-pytorch-l4t-r35.3.1
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
+
+ARG ULTRALYTICS_SPEC="ultralytics>=8.4.0,<8.5.0"
+
+RUN set -eu; \
+    apt-get update; \
+    EXTRA_PKGS=""; \
+    if ! command -v colcon >/dev/null 2>&1; then \
+        EXTRA_PKGS="${EXTRA_PKGS} python3-colcon-common-extensions"; \
+    fi; \
+    for ros_pkg in ros-humble-rmw-cyclonedds-cpp ros-humble-vision-msgs; do \
+        if apt-cache show "${ros_pkg}" >/dev/null 2>&1; then \
+            EXTRA_PKGS="${EXTRA_PKGS} ${ros_pkg}"; \
+        fi; \
+    done; \
+    apt-get install -y --no-install-recommends \
+        git \
+        python3-pip \
+        python3-yaml \
+        iproute2 \
+        iputils-ping \
+        libgl1 \
+        libglib2.0-0 \
+        libgomp1 \
+        ${EXTRA_PKGS}; \
+    rm -rf /var/lib/apt/lists/*
+
+# Pin preinstalled Jetson PyTorch/torchvision wheels and numpy<2 so pip does not
+# overwrite JetPack's CUDA-enabled binaries or upgrade NumPy to 2.x.
+RUN set -eu; \
+    python3 -c 'import importlib.metadata as m; lines = ["numpy>=1.23.0,<2"]; \
+        [lines.append(f"{pkg}=={m.version(pkg)}") for pkg in ("torch", "torchvision") if any(d.metadata.get("Name", "").lower() == pkg for d in m.distributions())]; \
+        open("/tmp/jetson-pip-constraints.txt", "w").write("\n".join(lines) + "\n")'; \
+    pip3 install --no-cache-dir -c /tmp/jetson-pip-constraints.txt \
+        "${ULTRALYTICS_SPEC}" \
+        "numpy>=1.23.0,<2" \
+        "packaging>=24.0" \
+        "onnx"; \
+    rm -f /tmp/jetson-pip-constraints.txt
+
+COPY docker/pc2-yolo/jetson_numpy_compat.py /tmp/jetson_numpy_compat.py
+RUN set -eu; \
+    PURELIB="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+    cp /tmp/jetson_numpy_compat.py "${PURELIB}/jetson_numpy_compat.py"; \
+    printf 'import jetson_numpy_compat\n' > "${PURELIB}/jetson_numpy_compat.pth"; \
+    rm -f /tmp/jetson_numpy_compat.py
+
+WORKDIR /opt/g1_perception_ws
+COPY src/g1_perception_nodes /opt/g1_perception_ws/src/g1_perception_nodes
+RUN /bin/bash -c 'set -euo pipefail; \
+    if [[ -f /opt/ros/humble/install/setup.bash ]]; then \
+        set +u; source /opt/ros/humble/install/setup.bash; set -u; \
+    elif [[ -f /opt/ros/humble/setup.bash ]]; then \
+        set +u; source /opt/ros/humble/setup.bash; set -u; \
+    fi; \
+    if ! ros2 pkg prefix vision_msgs >/dev/null 2>&1; then \
+        git clone --branch ros2 --depth 1 https://github.com/ros-perception/vision_msgs.git /opt/g1_perception_ws/src/vision_msgs; \
+    fi; \
+    if ! ros2 pkg prefix rmw_cyclonedds_cpp >/dev/null 2>&1; then \
+        git clone --branch releases/0.10.x --depth 1 https://github.com/eclipse-cyclonedds/cyclonedds.git /opt/g1_perception_ws/src/cyclonedds; \
+        git clone --branch humble --depth 1 https://github.com/ros2/rmw_cyclonedds.git /opt/g1_perception_ws/src/rmw_cyclonedds; \
+    fi; \
+    colcon build --symlink-install'
+
+COPY docker/pc2-yolo/cyclonedds_pc2.xml /etc/cyclonedds/cyclonedds_pc2.xml
+COPY docker/pc2-yolo/yolo_config.sh /usr/local/lib/yolo_config.sh
+COPY docker/pc2-yolo/entrypoint.sh /usr/local/bin/yolo-entrypoint.sh
+COPY docker/pc2-yolo/yolo_export_engine.sh /usr/local/bin/yolo-export-engine.sh
+RUN chmod +x \
+        /usr/local/lib/yolo_config.sh \
+        /usr/local/bin/yolo-entrypoint.sh \
+        /usr/local/bin/yolo-export-engine.sh && \
+    mkdir -p /models
+
+ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+ENV CYCLONEDDS_URI=file:///etc/cyclonedds/cyclonedds_pc2.xml
+ENV HOME=/tmp
+ENV ROS_LOG_DIR=/tmp
+ENV YOLO_CONFIG_DIR=/tmp/Ultralytics
+ENV YOLO_MODELS_DIR=/models
+ENV YOLO_MODEL_PATH=/models/best.engine
+ENV YOLO_DEVICE=auto
+ENV YOLO_CONF_THRESHOLD=0.50
+ENV YOLO_IOU_THRESHOLD=0.45
+ENV YOLO_IMGSZ=640
+ENV YOLO_MAX_FPS=0.0
+ENV YOLO_PUBLISH_ANNOTATED_IMAGE=true
+ENV YOLO_ITEM_CLASS_NAMES=
+ENV G1_PC2_EXPECTED_L4T_RELEASE=R35.3.1
+
+ENTRYPOINT ["/usr/local/bin/yolo-entrypoint.sh"]

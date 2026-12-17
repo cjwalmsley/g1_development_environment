@@ -1,0 +1,26 @@
+services:
+  g1-pc2-yolo:
+    image: g1-pc2-yolo:arm64
+    container_name: g1_pc2_yolo
+    runtime: nvidia
+    network_mode: host
+    ipc: host
+    restart: "no"
+    environment:
+      - HOME=/tmp
+      - ROS_LOG_DIR=/tmp
+      - RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+      - CYCLONEDDS_URI=file:///etc/cyclonedds/cyclonedds_pc2.xml
+      - YOLO_CONFIG_DIR=/tmp/Ultralytics
+      - YOLO_MODELS_DIR=/models
+      - YOLO_MODEL_PATH=${YOLO_MODEL_PATH:-/models/best.engine}
+      - YOLO_DEVICE=${YOLO_DEVICE:-auto}
+      - YOLO_CONF_THRESHOLD=${YOLO_CONF_THRESHOLD:-0.50}
+      - YOLO_IOU_THRESHOLD=${YOLO_IOU_THRESHOLD:-0.45}
+      - YOLO_IMGSZ=${YOLO_IMGSZ:-640}
+      - YOLO_MAX_FPS=${YOLO_MAX_FPS:-0.0}
+      - YOLO_PUBLISH_ANNOTATED_IMAGE=${YOLO_PUBLISH_ANNOTATED_IMAGE:-true}
+      - YOLO_ITEM_CLASS_NAMES=${YOLO_ITEM_CLASS_NAMES:-}
+    volumes:
+      - ./cyclonedds_pc2.xml:/etc/cyclonedds/cyclonedds_pc2.xml:ro
+      - ${YOLO_HOST_MODELS_DIR:-./models}:/models:ro
