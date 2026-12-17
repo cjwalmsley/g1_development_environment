@@ -216,9 +216,21 @@ def test_jetson_dockerfile_and_dockerignore_contract():
     dockerfile_text = DOCKERFILE_JETSON.read_text(encoding="utf-8")
     assert "ARG BASE_IMAGE=dustynv/ros:humble-pytorch-l4t-r35.3.1" in dockerfile_text
     assert "FROM ${BASE_IMAGE}" in dockerfile_text
+    assert (
+        "https://raw.githubusercontent.com/ros/rosdistro/master/ros.key"
+        in dockerfile_text
+    )
+    assert "/usr/share/keyrings/ros-archive-keyring.gpg" in dockerfile_text
+    assert dockerfile_text.index("ros-archive-keyring.gpg") < dockerfile_text.index(
+        "apt-get update"
+    )
     assert 'ARG ULTRALYTICS_SPEC="ultralytics>=8.4.0,<8.5.0"' in dockerfile_text
     assert "numpy>=1.23.0,<2" in dockerfile_text
     assert "jetson-pip-constraints.txt" in dockerfile_text
+    assert "--no-deps" in dockerfile_text
+    assert "ultralytics-thop" in dockerfile_text
+    assert "site.getsitepackages()[0]" in dockerfile_text
+    assert 'sysconfig.get_path("purelib")' not in dockerfile_text
     assert "jetson_numpy_compat.py" in dockerfile_text
     assert "jetson_numpy_compat.pth" in dockerfile_text
     assert "vision_msgs" in dockerfile_text
