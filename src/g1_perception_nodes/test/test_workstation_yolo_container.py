@@ -500,6 +500,10 @@ def test_workstation_dockerfile_and_dockerignore_contract():
     assert "ultralytics" not in ros_base_section
 
     assert "ARG TORCH_VARIANT=cpu" in workstation_section
+    assert (
+        "ARG ROCM_INDEX_URL=https://download.pytorch.org/whl/rocm6.4"
+        in workstation_section
+    )
     for variant in ("cpu", "cuda", "rocm"):
         assert variant in workstation_section
     assert "ultralytics>=8.4.0,<8.5.0" in workstation_section

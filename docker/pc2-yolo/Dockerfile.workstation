@@ -26,7 +26,7 @@ FROM ros-base AS workstation
 ARG TORCH_VARIANT=cpu
 ARG CPU_INDEX_URL=https://download.pytorch.org/whl/cpu
 ARG CUDA_INDEX_URL=https://download.pytorch.org/whl/cu124
-ARG ROCM_INDEX_URL=https://download.pytorch.org/whl/rocm6.2
+ARG ROCM_INDEX_URL=https://download.pytorch.org/whl/rocm6.4
 ARG ULTRALYTICS_SPEC="ultralytics>=8.4.0,<8.5.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
