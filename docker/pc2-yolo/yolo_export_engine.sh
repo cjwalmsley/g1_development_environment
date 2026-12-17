@@ -2,23 +2,6 @@
 # In-container TensorRT FP16 engine export helper for JetPack 5.1.1 (L4T R35.3.1).
 set -euo pipefail
 
-for setup_file in \
-    /opt/ros/humble/install/setup.bash \
-    /opt/ros/humble/setup.bash \
-    /opt/g1_perception_ws/install/setup.bash \
-    /workspace/install/setup.bash; do
-    if [[ -f "${setup_file}" ]]; then
-        set +u
-        # shellcheck disable=SC1090
-        source "${setup_file}"
-        set -u
-    fi
-done
-
-export HOME="${HOME:-/tmp}"
-export ROS_LOG_DIR="${ROS_LOG_DIR:-/tmp}"
-export YOLO_CONFIG_DIR="${YOLO_CONFIG_DIR:-/tmp/Ultralytics}"
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "/usr/local/lib/yolo_config.sh" ]]; then
     # shellcheck disable=SC1091
@@ -27,6 +10,8 @@ else
     # shellcheck disable=SC1091
     source "${SCRIPT_DIR}/yolo_config.sh"
 fi
+
+yolo_source_ros_env
 
 YOLO_MODELS_DIR="${YOLO_MODELS_DIR:-/models}"
 MODEL_PATH="${YOLO_EXPORT_MODEL_PATH:-/models/best.pt}"
@@ -53,37 +38,30 @@ Options:
 EOF
 }
 
-require_value() {
-    if [[ $# -lt 2 || -z "${2}" ]]; then
-        echo "Error: option '$1' requires a value." >&2
-        exit 2
-    fi
-}
-
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model|--model-path)
-            require_value "$@"
+            yolo_require_arg "$@"
             MODEL_PATH="$2"
             shift 2
             ;;
         --output)
-            require_value "$@"
+            yolo_require_arg "$@"
             OUTPUT_PATH="$2"
             shift 2
             ;;
         --imgsz)
-            require_value "$@"
+            yolo_require_arg "$@"
             IMGSZ="$2"
             shift 2
             ;;
         --device)
-            require_value "$@"
+            yolo_require_arg "$@"
             DEVICE="$2"
             shift 2
             ;;
         --workspace)
-            require_value "$@"
+            yolo_require_arg "$@"
             WORKSPACE="$2"
             shift 2
             ;;
@@ -105,17 +83,9 @@ done
 
 RESOLVED_MODEL="$(yolo_resolve_model_path "${MODEL_PATH}" "${YOLO_MODELS_DIR}")" || exit 2
 RESOLVED_IMGSZ="$(yolo_validate_pos_int "imgsz" "${IMGSZ}")" || exit 2
-
-if [[ -z "${DEVICE}" ]]; then
-    echo "Error: --device must not be empty." >&2
-    exit 2
-fi
-
+DEVICE="$(yolo_validate_device "--device" "${DEVICE}")" || exit 2
 if [[ -n "${WORKSPACE}" ]]; then
-    if [[ ! "${WORKSPACE}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ "${WORKSPACE}" =~ ^0+(\.0+)?$ ]]; then
-        echo "Error: --workspace must be a positive number (> 0), got '${WORKSPACE}'." >&2
-        exit 2
-    fi
+    WORKSPACE="$(yolo_validate_pos_float "--workspace" "${WORKSPACE}")" || exit 2
 fi
 
 if [[ -n "${OUTPUT_PATH}" ]]; then

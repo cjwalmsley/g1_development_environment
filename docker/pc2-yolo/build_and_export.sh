@@ -59,17 +59,17 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --tag)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             IMAGE_TAG="$2"
             shift 2
             ;;
         --base-image)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             BASE_IMAGE="$2"
             shift 2
             ;;
         --export-path)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             TAR_PATH="$2"
             shift 2
             ;;
@@ -93,7 +93,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-TAR_PATH="$(pc2_resolve_abs_path "${TAR_PATH}")"
+TAR_PATH="$(yolo_resolve_abs_path "${TAR_PATH}")"
 
 BUILD_CMD=(
     docker buildx build
@@ -119,10 +119,12 @@ DEPLOY_FILES=(
 )
 
 if [[ "${DRY_RUN}" == "true" ]]; then
+    if [[ "${DEPLOY}" == "true" ]]; then
+        printf 'ssh %q %q\n' "${TARGET}" "cat '/etc/nv_tegra_release' 2>/dev/null || true"
+    fi
     printf '%q ' "${BUILD_CMD[@]}"
     printf '\n'
     if [[ "${DEPLOY}" == "true" ]]; then
-        printf 'ssh %q %q\n' "${TARGET}" "cat '/etc/nv_tegra_release' 2>/dev/null || true"
         printf 'ssh %q %q\n' "${TARGET}" "mkdir -p ~/g1_pc2_yolo/models"
         printf 'scp '
         printf '%q ' "${DEPLOY_FILES[@]}"

@@ -1,6 +1,66 @@
 #!/usr/bin/env bash
 # Shared configuration defaults, CLI parsing, and validation for portable YOLO26 Item detection containers.
 
+yolo_source_ros_env() {
+    local setup_files=("$@")
+    if [[ ${#setup_files[@]} -eq 0 ]]; then
+        setup_files=(
+            /opt/ros/humble/install/setup.bash
+            /opt/ros/humble/setup.bash
+            /opt/g1_perception_ws/install/setup.bash
+            /workspace/install/setup.bash
+        )
+    fi
+    local setup_file
+    for setup_file in "${setup_files[@]}"; do
+        if [[ -f "${setup_file}" ]]; then
+            set +u
+            # shellcheck disable=SC1090
+            source "${setup_file}"
+            set -u
+        fi
+    done
+    export HOME="${HOME:-/tmp}"
+    export ROS_LOG_DIR="${ROS_LOG_DIR:-/tmp}"
+    export YOLO_CONFIG_DIR="${YOLO_CONFIG_DIR:-/tmp/Ultralytics}"
+}
+
+yolo_require_arg() {
+    if [[ $# -lt 2 || -z "${2}" ]]; then
+        echo "Error: option '$1' requires a value." >&2
+        exit 2
+    fi
+}
+
+yolo_resolve_abs_path() {
+    local target="$1"
+    if [[ "${target}" == /* ]]; then
+        printf '%s\n' "${target}"
+    else
+        printf '%s/%s\n' "$(pwd)" "${target#./}"
+    fi
+}
+
+yolo_validate_pos_float() {
+    local name="$1"
+    local raw="$2"
+    if [[ ! "${raw}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ "${raw}" =~ ^0+(\.0+)?$ ]]; then
+        echo "Error: ${name} must be a positive number (> 0), got '${raw}'." >&2
+        return 1
+    fi
+    printf '%s\n' "${raw}"
+}
+
+yolo_validate_device() {
+    local name="$1"
+    local raw="$2"
+    if [[ -z "${raw}" ]]; then
+        echo "Error: ${name} must not be empty." >&2
+        return 1
+    fi
+    printf '%s\n' "${raw}"
+}
+
 yolo_init_defaults() {
     YOLO_MODELS_DIR="${YOLO_MODELS_DIR:-/models}"
     YOLO_MODEL_PATH="${YOLO_MODEL_PATH-${YOLO_MODELS_DIR}/best.pt}"
@@ -109,11 +169,9 @@ yolo_resolve_config() {
         yolo_resolve_model_path "${YOLO_MODEL_PATH}" "${YOLO_MODELS_DIR}"
     )" || return 1
 
-    if [[ -z "${YOLO_DEVICE}" ]]; then
-        echo "Error: YOLO_DEVICE must not be empty." >&2
-        return 1
-    fi
-    YOLO_RESOLVED_DEVICE="${YOLO_DEVICE}"
+    YOLO_RESOLVED_DEVICE="$(
+        yolo_validate_device "YOLO_DEVICE" "${YOLO_DEVICE}"
+    )" || return 1
 
     YOLO_RESOLVED_CONF_THRESHOLD="$(
         yolo_validate_unit_float "YOLO_CONF_THRESHOLD" "${YOLO_CONF_THRESHOLD}"

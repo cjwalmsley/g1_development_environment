@@ -4,25 +4,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PC2_FALLBACK_DIR="${HOME:-/tmp}/g1_pc2_yolo"
+if [[ -f "${SCRIPT_DIR}/pc2_common.sh" ]]; then
+    PC2_COMMON_PATH="${SCRIPT_DIR}/pc2_common.sh"
+elif [[ -f "${PC2_FALLBACK_DIR}/pc2_common.sh" ]]; then
+    PC2_COMMON_PATH="${PC2_FALLBACK_DIR}/pc2_common.sh"
+else
+    echo "Error: pc2_common.sh not found in '${SCRIPT_DIR}' or '${PC2_FALLBACK_DIR}'." >&2
+    exit 1
+fi
 
-resolve_helper() {
-    local filename="$1"
-    local fallback_dir="${HOME:-/tmp}/g1_pc2_yolo"
-    if [[ -f "${SCRIPT_DIR}/${filename}" ]]; then
-        printf '%s\n' "${SCRIPT_DIR}/${filename}"
-    elif [[ -f "${fallback_dir}/${filename}" ]]; then
-        printf '%s\n' "${fallback_dir}/${filename}"
-    else
-        echo "Error: ${filename} not found in '${SCRIPT_DIR}' or '${fallback_dir}'." >&2
-        exit 1
-    fi
-}
-
-YOLO_CONFIG_PATH="$(resolve_helper "yolo_config.sh")"
-PC2_COMMON_PATH="$(resolve_helper "pc2_common.sh")"
-
-# shellcheck disable=SC1090
-source "${YOLO_CONFIG_PATH}"
 # shellcheck disable=SC1090
 source "${PC2_COMMON_PATH}"
 
@@ -50,10 +41,6 @@ if [[ -n "${CYCLONEDDS_CONFIG+x}" ]]; then
     CYCLONEDDS_CONFIG_EXPLICIT=true
 fi
 CYCLONEDDS_CONFIG="${CYCLONEDDS_CONFIG:-${HOME:-/tmp}/g1_pc2_yolo/cyclonedds_pc2.xml}"
-if [[ -n "${CYCLONEDDS_CONFIG_OVERRIDE+x}" ]]; then
-    CYCLONEDDS_CONFIG="${CYCLONEDDS_CONFIG_OVERRIDE}"
-    CYCLONEDDS_CONFIG_EXPLICIT=true
-fi
 CONTAINER_NAME="${CONTAINER_NAME:-g1_pc2_yolo}"
 IMAGE_TAG="${IMAGE_TAG:-g1-pc2-yolo:arm64}"
 MODE=""
@@ -97,45 +84,30 @@ EOF
 }
 
 while [[ $# -gt 0 ]]; do
+    if pc2_parse_mode_flag "$@"; then
+        shift "${PC2_PARSED_SHIFT}"
+        continue
+    fi
     case "$1" in
-        --local)
-            MODE="local"
-            shift
-            ;;
-        --remote)
-            MODE="remote"
-            if [[ $# -ge 2 && "${2}" != -* ]]; then
-                TARGET="$2"
-                shift 2
-            else
-                shift
-            fi
-            ;;
-        --target|--host)
-            pc2_require_target_arg "$@"
-            MODE="remote"
-            TARGET="$2"
-            shift 2
-            ;;
         --models-dir)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             HOST_MODELS_DIR="$2"
             HOST_MODELS_DIR_EXPLICIT=true
             shift 2
             ;;
         --cyclonedds-config)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             CYCLONEDDS_CONFIG="$2"
             CYCLONEDDS_CONFIG_EXPLICIT=true
             shift 2
             ;;
         --image)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             IMAGE_TAG="$2"
             shift 2
             ;;
         --name)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             CONTAINER_NAME="$2"
             shift 2
             ;;
@@ -198,7 +170,7 @@ if [[ "${MODE}" == "remote" ]]; then
         REMOTE_ENV+=("YOLO_HOST_MODELS_DIR=$(printf '%q' "${HOST_MODELS_DIR}")")
     fi
     if [[ "${CYCLONEDDS_CONFIG_EXPLICIT}" == "true" ]]; then
-        REMOTE_ENV+=("CYCLONEDDS_CONFIG_OVERRIDE=$(printf '%q' "${CYCLONEDDS_CONFIG}")")
+        REMOTE_ENV+=("CYCLONEDDS_CONFIG=$(printf '%q' "${CYCLONEDDS_CONFIG}")")
     fi
     if [[ -n "${ROS_DOMAIN_ID:-}" ]]; then
         REMOTE_ENV+=("ROS_DOMAIN_ID=$(printf '%q' "${ROS_DOMAIN_ID}")")
@@ -207,13 +179,14 @@ if [[ "${MODE}" == "remote" ]]; then
         REMOTE_ENV+=("EXPECTED_L4T_RELEASE=$(printf '%q' "${EXPECTED_L4T_RELEASE}")")
     fi
 
+    printf -v ENV_PREFIX '%s ' "${REMOTE_ENV[@]}"
     REMOTE_ARGS=("--local")
     if [[ "${FOLLOW_LOGS}" == "false" ]]; then
         REMOTE_ARGS+=("--no-logs")
     fi
     if [[ "${DRY_RUN}" == "true" ]]; then
         REMOTE_ARGS+=("--dry-run")
-        printf 'ssh -t %q <bundled start_yolo.sh %s>\n' "${TARGET}" "${REMOTE_ARGS[*]}"
+        printf 'ssh -t %q %s<bundled start_yolo.sh %s>\n' "${TARGET}" "${ENV_PREFIX}" "${REMOTE_ARGS[*]}"
         exit 0
     fi
 
@@ -222,7 +195,6 @@ if [[ "${MODE}" == "remote" ]]; then
         exit 1
     fi
 
-    printf -v ENV_PREFIX '%s ' "${REMOTE_ENV[@]}"
     printf -v ARG_SUFFIX '%q ' "${REMOTE_ARGS[@]}"
     REMOTE_CMD="$(pc2_build_remote_bundle_cmd "${BASH_SOURCE[0]}" "${YOLO_CONFIG_PATH}" "${PC2_COMMON_PATH}" "${ENV_PREFIX}" "${ARG_SUFFIX}")"
 
@@ -230,8 +202,8 @@ if [[ "${MODE}" == "remote" ]]; then
     exec ssh -t "${TARGET}" "${REMOTE_CMD}"
 fi
 
-HOST_MODELS_DIR="$(pc2_resolve_abs_path "${HOST_MODELS_DIR}")"
-CYCLONEDDS_CONFIG="$(pc2_resolve_abs_path "${CYCLONEDDS_CONFIG}")"
+HOST_MODELS_DIR="$(yolo_resolve_abs_path "${HOST_MODELS_DIR}")"
+CYCLONEDDS_CONFIG="$(yolo_resolve_abs_path "${CYCLONEDDS_CONFIG}")"
 
 pc2_check_l4t_release
 

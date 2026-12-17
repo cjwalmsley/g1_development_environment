@@ -4,31 +4,25 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PC2_FALLBACK_DIR="${HOME:-/tmp}/g1_pc2_yolo"
+if [[ -f "${SCRIPT_DIR}/pc2_common.sh" ]]; then
+    PC2_COMMON_PATH="${SCRIPT_DIR}/pc2_common.sh"
+elif [[ -f "${PC2_FALLBACK_DIR}/pc2_common.sh" ]]; then
+    PC2_COMMON_PATH="${PC2_FALLBACK_DIR}/pc2_common.sh"
+else
+    echo "Error: pc2_common.sh not found in '${SCRIPT_DIR}' or '${PC2_FALLBACK_DIR}'." >&2
+    exit 1
+fi
 
-resolve_helper() {
-    local filename="$1"
-    local fallback_dir="${HOME:-/tmp}/g1_pc2_yolo"
-    if [[ -f "${SCRIPT_DIR}/${filename}" ]]; then
-        printf '%s\n' "${SCRIPT_DIR}/${filename}"
-    elif [[ -f "${fallback_dir}/${filename}" ]]; then
-        printf '%s\n' "${fallback_dir}/${filename}"
-    else
-        echo "Error: ${filename} not found in '${SCRIPT_DIR}' or '${fallback_dir}'." >&2
-        exit 1
-    fi
-}
-
-YOLO_CONFIG_PATH="$(resolve_helper "yolo_config.sh")"
-PC2_COMMON_PATH="$(resolve_helper "pc2_common.sh")"
-
-# shellcheck disable=SC1090
-source "${YOLO_CONFIG_PATH}"
 # shellcheck disable=SC1090
 source "${PC2_COMMON_PATH}"
 
 TARGET="${G1_PC2_TARGET:-unitree@192.168.123.164}"
 HOST_MODELS_DIR="${YOLO_HOST_MODELS_DIR:-${HOME:-/tmp}/g1_pc2_yolo/models}"
 MODELS_DIR_EXPLICIT=false
+if [[ -n "${YOLO_HOST_MODELS_DIR+x}" ]]; then
+    MODELS_DIR_EXPLICIT=true
+fi
 MODEL_SPEC="${YOLO_EXPORT_MODEL:-best.pt}"
 OUTPUT_SPEC="${YOLO_EXPORT_OUTPUT:-}"
 IMGSZ="${YOLO_EXPORT_IMGSZ:-640}"
@@ -62,59 +56,44 @@ EOF
 }
 
 while [[ $# -gt 0 ]]; do
+    if pc2_parse_mode_flag "$@"; then
+        shift "${PC2_PARSED_SHIFT}"
+        continue
+    fi
     case "$1" in
-        --local)
-            MODE="local"
-            shift
-            ;;
-        --remote)
-            MODE="remote"
-            if [[ $# -ge 2 && "${2}" != -* ]]; then
-                TARGET="$2"
-                shift 2
-            else
-                shift
-            fi
-            ;;
-        --target|--host)
-            pc2_require_target_arg "$@"
-            MODE="remote"
-            TARGET="$2"
-            shift 2
-            ;;
         --models-dir)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             HOST_MODELS_DIR="$2"
             MODELS_DIR_EXPLICIT=true
             shift 2
             ;;
         --model|--model-path)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             MODEL_SPEC="$2"
             shift 2
             ;;
         --output)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             OUTPUT_SPEC="$2"
             shift 2
             ;;
         --imgsz)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             IMGSZ="$2"
             shift 2
             ;;
         --device)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             DEVICE="$2"
             shift 2
             ;;
         --workspace)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             WORKSPACE="$2"
             shift 2
             ;;
         --image)
-            pc2_require_arg "$@"
+            yolo_require_arg "$@"
             IMAGE_TAG="$2"
             shift 2
             ;;
@@ -163,17 +142,9 @@ normalize_models_relpath() {
 
 MODEL_REL="$(normalize_models_relpath "--model" "${MODEL_SPEC}")" || exit 2
 IMGSZ="$(yolo_validate_pos_int "imgsz" "${IMGSZ}")" || exit 2
-
-if [[ -z "${DEVICE}" ]]; then
-    echo "Error: --device must not be empty." >&2
-    exit 2
-fi
-
+DEVICE="$(yolo_validate_device "--device" "${DEVICE}")" || exit 2
 if [[ -n "${WORKSPACE}" ]]; then
-    if [[ ! "${WORKSPACE}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ "${WORKSPACE}" =~ ^0+(\.0+)?$ ]]; then
-        echo "Error: --workspace must be a positive number (> 0), got '${WORKSPACE}'." >&2
-        exit 2
-    fi
+    WORKSPACE="$(yolo_validate_pos_float "--workspace" "${WORKSPACE}")" || exit 2
 fi
 
 if [[ -n "${OUTPUT_SPEC}" ]]; then
@@ -191,6 +162,15 @@ if [[ -z "${MODE}" ]]; then
 fi
 
 if [[ "${MODE}" == "remote" ]]; then
+    REMOTE_ENV=()
+    if [[ -n "${EXPECTED_L4T_RELEASE:-}" ]]; then
+        REMOTE_ENV+=("EXPECTED_L4T_RELEASE=$(printf '%q' "${EXPECTED_L4T_RELEASE}")")
+    fi
+    ENV_PREFIX=""
+    if [[ ${#REMOTE_ENV[@]} -gt 0 ]]; then
+        printf -v ENV_PREFIX '%s ' "${REMOTE_ENV[@]}"
+    fi
+
     REMOTE_ARGS=(
         --local
         --model "${MODEL_REL}"
@@ -208,7 +188,7 @@ if [[ "${MODE}" == "remote" ]]; then
 
     if [[ "${DRY_RUN}" == "true" ]]; then
         REMOTE_ARGS+=(--dry-run)
-        printf 'ssh -t %q <bundled export_engine.sh %s>\n' "${TARGET}" "${REMOTE_ARGS[*]}"
+        printf 'ssh -t %q %s<bundled export_engine.sh %s>\n' "${TARGET}" "${ENV_PREFIX}" "${REMOTE_ARGS[*]}"
         exit 0
     fi
 
@@ -218,12 +198,12 @@ if [[ "${MODE}" == "remote" ]]; then
     fi
 
     printf -v ARG_SUFFIX '%q ' "${REMOTE_ARGS[@]}"
-    REMOTE_CMD="$(pc2_build_remote_bundle_cmd "${BASH_SOURCE[0]}" "${YOLO_CONFIG_PATH}" "${PC2_COMMON_PATH}" "" "${ARG_SUFFIX}")"
+    REMOTE_CMD="$(pc2_build_remote_bundle_cmd "${BASH_SOURCE[0]}" "${YOLO_CONFIG_PATH}" "${PC2_COMMON_PATH}" "${ENV_PREFIX}" "${ARG_SUFFIX}")"
     echo "Running TensorRT FP16 export on ${TARGET}..."
     exec ssh -t "${TARGET}" "${REMOTE_CMD}"
 fi
 
-HOST_MODELS_DIR="$(pc2_resolve_abs_path "${HOST_MODELS_DIR}")"
+HOST_MODELS_DIR="$(yolo_resolve_abs_path "${HOST_MODELS_DIR}")"
 HOST_MODEL_PATH="${HOST_MODELS_DIR}/${MODEL_REL}"
 HOST_OUTPUT_PATH="${HOST_MODELS_DIR}/${OUTPUT_REL}"
 CONTAINER_MODEL_PATH="/models/${MODEL_REL}"

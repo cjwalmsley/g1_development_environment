@@ -1,28 +1,59 @@
 #!/usr/bin/env bash
 # Host-side and PC2 operational helpers for the Jetson YOLO26 container stack.
 
-pc2_require_arg() {
-    if [[ $# -lt 2 || -z "${2}" ]]; then
-        echo "Error: option '$1' requires a value." >&2
-        exit 2
-    fi
-}
+_PC2_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_PC2_FALLBACK_DIR="${HOME:-/tmp}/g1_pc2_yolo"
+if [[ -f "${_PC2_COMMON_DIR}/yolo_config.sh" ]]; then
+    YOLO_CONFIG_PATH="${_PC2_COMMON_DIR}/yolo_config.sh"
+elif [[ -f "${_PC2_FALLBACK_DIR}/yolo_config.sh" ]]; then
+    YOLO_CONFIG_PATH="${_PC2_FALLBACK_DIR}/yolo_config.sh"
+else
+    echo "Error: yolo_config.sh not found in '${_PC2_COMMON_DIR}' or '${_PC2_FALLBACK_DIR}'." >&2
+    exit 1
+fi
+
+if ! declare -F yolo_require_arg >/dev/null 2>&1; then
+    # shellcheck disable=SC1090
+    source "${YOLO_CONFIG_PATH}"
+fi
 
 pc2_require_target_arg() {
-    pc2_require_arg "$@"
+    yolo_require_arg "$@"
     if [[ "${2}" == -* ]]; then
         echo "Error: $1 requires a <user@host> argument." >&2
         exit 2
     fi
 }
 
-pc2_resolve_abs_path() {
-    local target="$1"
-    if [[ "${target}" == /* ]]; then
-        printf '%s\n' "${target}"
-    else
-        printf '%s/%s\n' "$(pwd)" "${target#./}"
-    fi
+pc2_parse_mode_flag() {
+    PC2_PARSED_SHIFT=0
+    case "$1" in
+        --local)
+            MODE="local"
+            PC2_PARSED_SHIFT=1
+            return 0
+            ;;
+        --remote)
+            MODE="remote"
+            if [[ $# -ge 2 && "${2}" != -* ]]; then
+                TARGET="$2"
+                PC2_PARSED_SHIFT=2
+            else
+                PC2_PARSED_SHIFT=1
+            fi
+            return 0
+            ;;
+        --target|--host)
+            pc2_require_target_arg "$@"
+            MODE="remote"
+            TARGET="$2"
+            PC2_PARSED_SHIFT=2
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 pc2_parse_l4t_release() {

@@ -1,21 +1,11 @@
 #!/usr/bin/env bash
 # Host-side Docker CLI helpers for building, starting, and replaying bags in the workstation YOLO26 container.
 
-yolo_require_arg() {
-    if [[ $# -lt 2 || -z "${2}" ]]; then
-        echo "Error: option '$1' requires a value." >&2
-        exit 2
-    fi
-}
-
-yolo_resolve_abs_path() {
-    local target="$1"
-    if [[ "${target}" == /* ]]; then
-        printf '%s\n' "${target}"
-    else
-        printf '%s/%s\n' "$(pwd)" "${target#./}"
-    fi
-}
+_WORKSTATION_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if ! declare -F yolo_require_arg >/dev/null 2>&1; then
+    # shellcheck disable=SC1091
+    source "${_WORKSTATION_COMMON_DIR}/yolo_config.sh"
+fi
 
 yolo_validate_torch_variant() {
     local raw="${1,,}"

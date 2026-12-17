@@ -130,10 +130,7 @@ done
 
 TORCH_VARIANT="$(yolo_validate_torch_variant "${TORCH_VARIANT}")" || exit 2
 
-if [[ ! "${RATE}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ "${RATE}" =~ ^0+(\.0+)?$ ]]; then
-    echo "Error: --rate must be > 0, got '${RATE}'." >&2
-    exit 2
-fi
+RATE="$(yolo_validate_pos_float "--rate" "${RATE}")" || exit 2
 
 ROSBAG_DIR="$(yolo_resolve_abs_path "${ROSBAG_DIR}")"
 CYCLONEDDS_CONFIG="$(yolo_resolve_abs_path "${CYCLONEDDS_CONFIG}")"

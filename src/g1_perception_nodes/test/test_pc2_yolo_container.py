@@ -141,9 +141,12 @@ def test_jetson_numpy_compat_restores_np_bool_only_when_missing():
 
 
 def test_entrypoint_sources_install_setup_and_launches_engine_weights(tmp_path: Path):
-    """entrypoint.sh sources /opt/ros/humble/install/setup.bash and launches .engine weights."""
+    """entrypoint.sh delegates ROS setup to yolo_source_ros_env and launches .engine weights."""
     entrypoint_text = ENTRYPOINT_SH.read_text(encoding="utf-8")
-    assert "/opt/ros/humble/install/setup.bash" in entrypoint_text
+    assert "yolo_source_ros_env" in entrypoint_text
+    assert "/opt/ros/humble/install/setup.bash" in YOLO_CONFIG_SH.read_text(
+        encoding="utf-8"
+    )
 
     bin_dir = _prepare_stub_bin(tmp_path)
     args_log = tmp_path / "ros2_argv.log"
@@ -427,6 +430,126 @@ def test_pc2_active_model_env_write_and_safe_load_ignores_arbitrary_lines(
     assert not pwned_marker.exists()
 
 
+def test_yolo_config_shared_helpers(tmp_path: Path):
+    """yolo_config.sh provides shared arg, path, float, device, and ROS env helpers."""
+    bin_dir = _prepare_stub_bin(tmp_path)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    setup_ok = tmp_path / "setup_ok.bash"
+    setup_ok.write_text(
+        'unset UNSET_VAR_TEST; export TEST_ROS_SOURCED="yes"\n', encoding="utf-8"
+    )
+    setup_missing = tmp_path / "missing_setup.bash"
+
+    env = _build_clean_env(bin_dir)
+    env.pop("HOME", None)
+    env.pop("ROS_LOG_DIR", None)
+    env.pop("YOLO_CONFIG_DIR", None)
+
+    script = (
+        f'source "{YOLO_CONFIG_SH}"\n'
+        'yolo_require_arg "--tag" "mytag"\n'
+        'abs1="$(yolo_resolve_abs_path "/abs/path")"\n'
+        f'cd "{work_dir}"\n'
+        'abs2="$(yolo_resolve_abs_path "rel/path")"\n'
+        'abs3="$(yolo_resolve_abs_path "./dot/path")"\n'
+        'f1="$(yolo_validate_pos_float "--workspace" "0.5")"\n'
+        'f2="$(yolo_validate_pos_float "--workspace" "4.25")"\n'
+        'd1="$(yolo_validate_device "--device" "0")"\n'
+        'd2="$(yolo_validate_device "--device" "auto")"\n'
+        f'yolo_source_ros_env "{setup_ok}" "{setup_missing}"\n'
+        'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n" '
+        '"${abs1}" "${abs2}" "${abs3}" "${f1}" "${f2}" "${d1}" "${d2}" '
+        '"${TEST_ROS_SOURCED:-no}" "${HOME}" "${ROS_LOG_DIR}" "${YOLO_CONFIG_DIR}"\n'
+    )
+    res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == (
+        f"/abs/path|{work_dir}/rel/path|{work_dir}/dot/path|"
+        "0.5|4.25|0|auto|yes|/tmp|/tmp|/tmp/Ultralytics"
+    )
+
+    for bad_call, expected_rc in (
+        ('yolo_require_arg "--tag"', 2),
+        ('yolo_require_arg "--tag" ""', 2),
+        ('yolo_validate_pos_float "--workspace" "0"', 1),
+        ('yolo_validate_pos_float "--workspace" "0.0"', 1),
+        ('yolo_validate_pos_float "--workspace" "-1"', 1),
+        ('yolo_validate_pos_float "--workspace" "abc"', 1),
+        ('yolo_validate_device "--device" ""', 1),
+    ):
+        bad_res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f'source "{YOLO_CONFIG_SH}" && {bad_call}'],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_res.returncode == expected_rc, f"{bad_call}: {bad_res.stderr}"
+
+
+def test_pc2_common_parse_mode_flag(tmp_path: Path):
+    """pc2_parse_mode_flag parses --local, --remote, and --target/--host consistently."""
+    bin_dir = _prepare_stub_bin(tmp_path)
+    env = _build_clean_env(bin_dir)
+
+    script = (
+        f'source "{PC2_COMMON_SH}"\n'
+        'run_case() {\n'
+        '  MODE=""; TARGET="default@host"; PC2_PARSED_SHIFT=0\n'
+        '  pc2_parse_mode_flag "$@"\n'
+        '  printf "%s|%s|%s\\n" "${MODE}" "${TARGET}" "${PC2_PARSED_SHIFT}"\n'
+        '}\n'
+        'run_case --local\n'
+        'run_case --remote\n'
+        'run_case --remote --dry-run\n'
+        'run_case --remote unitree@10.0.0.2\n'
+        'run_case --target unitree@10.0.0.3\n'
+        'run_case --host unitree@10.0.0.4\n'
+        'rc=0; pc2_parse_mode_flag --unknown || rc=$?\n'
+        'printf "unknown_rc=%s\\n" "${rc}"\n'
+    )
+    res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines() == [
+        "local|default@host|1",
+        "remote|default@host|1",
+        "remote|default@host|1",
+        "remote|unitree@10.0.0.2|2",
+        "remote|unitree@10.0.0.3|2",
+        "remote|unitree@10.0.0.4|2",
+        "unknown_rc=1",
+    ]
+
+    for bad_args in ("--target", "--target --dry-run", "--host ''"):
+        bad_res = subprocess.run(
+            [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                f'source "{PC2_COMMON_SH}" && pc2_parse_mode_flag {bad_args}',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_res.returncode == 2, f"{bad_args}: {bad_res.stderr}"
+
+
 def _install_stub_yolo(tmp_path: Path, create_engine: bool = True):
     """Install a stub yolo CLI that logs argv and creates a synthetic .engine file."""
     bin_dir = _prepare_stub_bin(tmp_path)
@@ -554,9 +677,7 @@ def test_yolo_export_engine_dry_run_and_validation_errors(tmp_path: Path):
         assert not yolo_log.exists()
 
 
-def _install_export_docker_bridge(
-    tmp_path: Path, models_dir: Path, yolo_log: Path
-):
+def _install_export_docker_bridge(tmp_path: Path, models_dir: Path):
     """Install a stub docker binary that executes yolo_export_engine.sh inside tmp_path."""
     bin_dir = _prepare_stub_bin(tmp_path)
     docker_log = tmp_path / "docker_calls.log"
@@ -612,9 +733,7 @@ def test_export_engine_local_end_to_end_creates_engine_and_active_model_env(
     tegra_file.write_text("# R35 (release), REVISION: 3.1, BOARD: t186ref\n", encoding="utf-8")
 
     yolo_bin_dir, yolo_log = _install_stub_yolo(tmp_path)
-    bin_dir, docker_log = _install_export_docker_bridge(
-        tmp_path, models_dir, yolo_log
-    )
+    bin_dir, docker_log = _install_export_docker_bridge(tmp_path, models_dir)
     # Keep stub yolo on PATH inside bridged container script.
     env = _build_clean_env(
         bin_dir,
@@ -692,10 +811,8 @@ def test_export_engine_remote_bundles_and_cleans_up_tmpdir(tmp_path: Path):
     remote_tegra = remote_root / "nv_tegra_release"
     remote_tegra.write_text("# R35 (release), REVISION: 3.1\n", encoding="utf-8")
 
-    yolo_bin_dir, yolo_log = _install_stub_yolo(remote_root)
-    remote_bin, _ = _install_export_docker_bridge(
-        remote_root, remote_models, yolo_log
-    )
+    yolo_bin_dir, _ = _install_stub_yolo(remote_root)
+    remote_bin, _ = _install_export_docker_bridge(remote_root, remote_models)
     remote_env = _build_clean_env(
         remote_bin,
         {
@@ -718,6 +835,95 @@ def test_export_engine_remote_bundles_and_cleans_up_tmpdir(tmp_path: Path):
     assert "YOLO_MODEL_PATH=/models/g1_items.engine" in (
         remote_models / "active_model.env"
     ).read_text(encoding="utf-8")
+
+
+def test_export_engine_remote_forwards_models_dir_and_expected_l4t_env(tmp_path: Path):
+    """export_engine.sh --remote forwards YOLO_HOST_MODELS_DIR and EXPECTED_L4T_RELEASE."""
+    remote_root = tmp_path / "remote"
+    remote_custom_models = remote_root / "custom_models"
+    remote_custom_models.mkdir(parents=True)
+    (remote_custom_models / "custom.pt").write_bytes(b"pt")
+    remote_tegra = remote_root / "nv_tegra_release"
+    remote_tegra.write_text("# R35 (release), REVISION: 3.1\n", encoding="utf-8")
+
+    local_bin = _prepare_stub_bin(tmp_path)
+    ssh_log = tmp_path / "ssh_argv.log"
+    _write_argv_logger_stub(local_bin / "ssh", ssh_log)
+
+    forward_env = {
+        "YOLO_HOST_MODELS_DIR": str(remote_custom_models),
+        "EXPECTED_L4T_RELEASE": "R35.4.1",
+    }
+    dry_res = subprocess.run(
+        [
+            "bash",
+            str(EXPORT_ENGINE_SH),
+            "--remote",
+            "unitree@192.168.123.164",
+            "--model",
+            "custom.pt",
+            "--imgsz",
+            "512",
+            "--dry-run",
+        ],
+        env=_build_clean_env(local_bin, forward_env),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_res.returncode == 0, dry_res.stderr
+    assert not ssh_log.exists()
+    assert "EXPECTED_L4T_RELEASE=R35.4.1" in dry_res.stdout
+    assert f"--models-dir {remote_custom_models}" in dry_res.stdout
+    assert "<bundled export_engine.sh" in dry_res.stdout
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(EXPORT_ENGINE_SH),
+            "--remote",
+            "unitree@192.168.123.164",
+            "--model",
+            "custom.pt",
+            "--imgsz",
+            "512",
+        ],
+        env=_build_clean_env(local_bin, forward_env),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    remote_cmd = ssh_log.read_text(encoding="utf-8").splitlines()[2]
+
+    remote_home = remote_root / "home"
+    remote_home.mkdir()
+    remote_tmp = remote_root / "tmp"
+    remote_tmp.mkdir()
+    yolo_bin_dir, _ = _install_stub_yolo(remote_root)
+    remote_bin, _ = _install_export_docker_bridge(remote_root, remote_custom_models)
+    remote_res = subprocess.run(
+        ["bash", "-c", remote_cmd],
+        env=_build_clean_env(
+            remote_bin,
+            {
+                "HOME": str(remote_home),
+                "TMPDIR": str(remote_tmp),
+                "NV_TEGRA_RELEASE_FILE": str(remote_tegra),
+                "PATH": f"{remote_bin}:{yolo_bin_dir}:{os.environ.get('PATH', '')}",
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert remote_res.returncode == 0, remote_res.stderr
+    assert (remote_custom_models / "custom.engine").is_file()
+    assert "YOLO_MODEL_PATH=/models/custom.engine" in (
+        remote_custom_models / "active_model.env"
+    ).read_text(encoding="utf-8")
+    assert "R35.3.1" in remote_res.stderr
+    assert "R35.4.1" in remote_res.stderr
 
 
 def test_export_engine_dry_run_and_invalid_paths_fail_fast(tmp_path: Path):
@@ -987,6 +1193,44 @@ def test_build_and_export_deploy_runs_l4t_preflight_and_copies_pc2_bundle(
     assert "buildx build" in docker_log.read_text(encoding="utf-8")
 
 
+def test_build_and_export_deploy_dry_run_matches_execution_order(tmp_path: Path):
+    """build_and_export.sh --deploy --dry-run prints L4T preflight before buildx."""
+    bin_dir, docker_log, ssh_log, scp_log = _install_deploy_ssh_and_scp(
+        tmp_path, "# R35 (release), REVISION: 3.1, BOARD: t186ref\\n"
+    )
+    res = subprocess.run(
+        [
+            "bash",
+            str(BUILD_AND_EXPORT_SH),
+            "--deploy",
+            "unitree@192.168.123.164",
+            "--dry-run",
+        ],
+        env=_build_clean_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert not docker_log.exists()
+    assert not ssh_log.exists()
+    assert not scp_log.exists()
+
+    lines = res.stdout.splitlines()
+    idx_l4t = next(i for i, line in enumerate(lines) if "nv_tegra_release" in line)
+    idx_build = next(i for i, line in enumerate(lines) if "docker buildx build" in line)
+    idx_mkdir = next(
+        i
+        for i, line in enumerate(lines)
+        if "mkdir" in line and "g1_pc2_yolo/models" in line
+    )
+    idx_scp = next(i for i, line in enumerate(lines) if line.startswith("scp "))
+    idx_load = next(
+        i for i, line in enumerate(lines) if "gunzip" in line and "load" in line
+    )
+    assert idx_l4t < idx_build < idx_mkdir < idx_scp < idx_load
+
+
 def _run_start_yolo(
     tmp_path: Path,
     cli_args,
@@ -1194,22 +1438,110 @@ def test_start_yolo_remote_forwards_cyclonedds_config_and_expected_l4t_env(
     tmp_path: Path,
 ):
     """CYCLONEDDS_CONFIG and EXPECTED_L4T_RELEASE env vars forward to remote PC2."""
-    custom_dds = "/opt/custom/cyclonedds_pc2.xml"
     missing_tegra = tmp_path / "no_tegra_release"
+    remote_root = tmp_path / "pc2"
+    remote_home = remote_root / "home"
+    remote_models = remote_home / "g1_pc2_yolo" / "models"
+    remote_models.mkdir(parents=True)
+    custom_dds = remote_root / "custom" / "cyclonedds_pc2.xml"
+    custom_dds.parent.mkdir(parents=True)
+    custom_dds.write_text("<CycloneDDS/>", encoding="utf-8")
+
     res, _, ssh_argv, _, _ = _run_start_yolo(
         tmp_path,
         ["--remote", "unitree@192.168.123.164", "--no-logs"],
         extra_env={
             "NV_TEGRA_RELEASE_FILE": str(missing_tegra),
-            "CYCLONEDDS_CONFIG": custom_dds,
+            "CYCLONEDDS_CONFIG": str(custom_dds),
             "EXPECTED_L4T_RELEASE": "R35.4.1",
         },
         tegra_text=None,
     )
     assert res.returncode == 0, res.stderr
     remote_cmd = ssh_argv[2]
-    assert f"CYCLONEDDS_CONFIG_OVERRIDE={custom_dds}" in remote_cmd
+    assert "CYCLONEDDS_CONFIG_OVERRIDE" not in remote_cmd
+    assert "CYCLONEDDS_CONFIG=" in remote_cmd
     assert "EXPECTED_L4T_RELEASE=R35.4.1" in remote_cmd
+
+    remote_tmp = remote_root / "tmp"
+    remote_tmp.mkdir()
+    remote_tegra = remote_root / "nv_tegra_release"
+    remote_tegra.write_text("# R35 (release), REVISION: 3.1\n", encoding="utf-8")
+    remote_bin, remote_docker_log = _install_multi_call_docker(remote_root)
+
+    remote_res = subprocess.run(
+        ["bash", "-c", remote_cmd],
+        env=_build_clean_env(
+            remote_bin,
+            {
+                "HOME": str(remote_home),
+                "TMPDIR": str(remote_tmp),
+                "NV_TEGRA_RELEASE_FILE": str(remote_tegra),
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert remote_res.returncode == 0, remote_res.stderr
+    assert "R35.3.1" in remote_res.stderr
+    assert "R35.4.1" in remote_res.stderr
+    remote_docker_calls = [
+        line.split()
+        for line in remote_docker_log.read_text(encoding="utf-8").splitlines()
+    ]
+    volumes = _extract_flag_values(remote_docker_calls[-1], "-v")
+    assert f"{custom_dds}:/etc/cyclonedds/cyclonedds_pc2.xml:ro" in volumes
+
+
+def test_start_yolo_remote_dry_run_includes_forwarded_overrides(tmp_path: Path):
+    """start_yolo.sh --remote --dry-run prints forwarded runtime overrides inline."""
+    missing_tegra = tmp_path / "no_tegra_release"
+    res, docker_calls, ssh_argv, _, _ = _run_start_yolo(
+        tmp_path,
+        [
+            "--remote",
+            "unitree@192.168.123.164",
+            "--conf-threshold",
+            "0.65",
+            "--model-path",
+            "custom.engine",
+            "--imgsz",
+            "512",
+            "--models-dir",
+            "/opt/models",
+            "--cyclonedds-config",
+            "/opt/dds.xml",
+            "--image",
+            "custom:tag",
+            "--name",
+            "custom_yolo",
+            "--no-logs",
+            "--dry-run",
+        ],
+        extra_env={
+            "NV_TEGRA_RELEASE_FILE": str(missing_tegra),
+            "EXPECTED_L4T_RELEASE": "R35.4.1",
+        },
+        tegra_text=None,
+    )
+    assert res.returncode == 0, res.stderr
+    assert docker_calls == []
+    assert ssh_argv == []
+    assert "base64" not in res.stdout
+    assert "ssh -t unitree@192.168.123.164" in res.stdout
+    assert "<bundled start_yolo.sh --local --no-logs --dry-run>" in res.stdout
+    for expected_env in (
+        "CONTAINER_NAME=custom_yolo",
+        "IMAGE_TAG=custom:tag",
+        "YOLO_CONF_THRESHOLD=0.65",
+        "YOLO_MODEL_PATH=/models/custom.engine",
+        "YOLO_IMGSZ=512",
+        "YOLO_HOST_MODELS_DIR=/opt/models",
+        "CYCLONEDDS_CONFIG=/opt/dds.xml",
+        "EXPECTED_L4T_RELEASE=R35.4.1",
+    ):
+        assert expected_env in res.stdout
 
 
 def test_start_yolo_dry_run_and_validation_failures_have_no_side_effects(
