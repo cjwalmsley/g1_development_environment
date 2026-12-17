@@ -35,7 +35,7 @@ names:
 | Subscription | `/camera/d435/color/image_raw` | `sensor_msgs/msg/Image` | `BEST_EFFORT`, `KEEP_LAST` depth `1` (latest-frame-wins worker drops stale queued frames) |
 | Publication | `/perception/detections` | `vision_msgs/msg/Detection2DArray` | `RELIABLE`, `KEEP_LAST` depth `10`; preserves exact source `header.stamp` and `frame_id`; `results[0].hypothesis.class_id` holds canonical **Item Class**; publishes empty `detections` array on empty-belt frames |
 | Debug publication | `/perception/annotated_image` | `sensor_msgs/msg/Image` (`bgr8`) | `BEST_EFFORT`, `KEEP_LAST` depth `1`; toggleable via `publish_annotated_image` (default `true`) |
-| Key parameters | `model_path`, `device`, `conf_threshold`, `iou_threshold`, `imgsz`, `max_fps`, `publish_annotated_image`, `item_class_names` | `device:=auto`, `conf:=0.50`, `iou:=0.45`, `imgsz:=640`, `max_fps:=0.0` | All except `model_path` support runtime `ros2 param set` updates |
+| Key parameters | `model_path`, `device`, `conf_threshold`, `iou_threshold`, `imgsz`, `max_fps`, `publish_annotated_image`, `item_class_names` | `device:=auto`, `conf_threshold:=0.50`, `iou_threshold:=0.45`, `imgsz:=640`, `max_fps:=0.0`, `publish_annotated_image:=true` | All except `model_path` support runtime `ros2 param set` updates |
 
 ---
 
@@ -116,7 +116,7 @@ Run inside **`g1_dev_linux`** or **`g1_dev_headless`** using `ros2 run g1_percep
 2. **Extract from recorded ROS 2 bags (`bag` subcommand):**
    ```bash
    ros2 run g1_perception_nodes extract_training_frames bag \
-     --input /workspace/captures/g1_items_train/bags/multi_item_01_<TIMESTAMP> \
+     --input /workspace/captures/g1_items_train/bags/item_multi_item_01_<TIMESTAMP> \
      --output /workspace/datasets/g1_items/raw_frames \
      --topic /camera/d435/color/image_raw \
      --stride 5 \
@@ -217,26 +217,27 @@ Run on the **Linux laptop** from the repository root (or inside a CUDA Python ve
 # Preview the resolved training command:
 ./scripts/train_yolo26.sh \
   --target cuda \
-  --data datasets/g1_items/prepared/dataset.yaml \
+  --data config/g1_items_dataset.yaml \
   --dry-run
 
 # Launch training (reduce --batch 8 if 6 GB laptop VRAM hits OOM):
 ./scripts/train_yolo26.sh \
   --target cuda \
-  --data datasets/g1_items/prepared/dataset.yaml \
+  --data config/g1_items_dataset.yaml \
   --batch 16 \
   --epochs 100 \
   --name g1_items_yolo26s_laptop
 ```
+*(Uses [`config/g1_items_dataset.yaml`](../config/g1_items_dataset.yaml), which points to `datasets/g1_items/prepared`. If you pass `datasets/g1_items/prepared/dataset.yaml` instead, first update its `path:` from `/workspace/datasets/g1_items/prepared` to `$PWD/datasets/g1_items/prepared`.)*
 
 ### B. Home Linux Workstation (AMD Radeon Pro 32 GB, ROCm)
 
-Run on the **home ROCm workstation** with PyTorch ROCm installed:
+Run on the **home ROCm workstation** from the repository root with PyTorch ROCm installed:
 
 ```bash
 ./scripts/train_yolo26.sh \
   --target rocm \
-  --data datasets/g1_items/prepared/dataset.yaml \
+  --data config/g1_items_dataset.yaml \
   --batch 32 \
   --epochs 100 \
   --name g1_items_yolo26s_rocm
