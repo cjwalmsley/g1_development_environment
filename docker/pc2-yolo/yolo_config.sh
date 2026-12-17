@@ -28,6 +28,65 @@ YOLO_OPTIONAL_VARS=(
     YOLO_ITEM_CLASS_NAMES
 )
 
+yolo_require_arg() {
+    if [[ $# -lt 2 || -z "${2}" ]]; then
+        echo "Error: option '$1' requires a value." >&2
+        exit 2
+    fi
+}
+
+yolo_resolve_abs_path() {
+    local target="$1"
+    if [[ "${target}" == /* ]]; then
+        printf '%s\n' "${target}"
+    else
+        printf '%s/%s\n' "$(pwd)" "${target#./}"
+    fi
+}
+
+yolo_append_docker_dds_args() {
+    local dds_mode="$1"
+    local cyclonedds_config="$2"
+    local -n out_arr="$3"
+
+    out_arr+=(
+        -e HOME=/tmp
+        -e ROS_LOG_DIR=/tmp
+        -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+    )
+    if [[ -n "${ROS_DOMAIN_ID:-}" ]]; then
+        out_arr+=(-e "ROS_DOMAIN_ID=${ROS_DOMAIN_ID}")
+    fi
+    if [[ "${dds_mode}" == "live" ]]; then
+        out_arr+=(
+            -e CYCLONEDDS_URI=file:///etc/cyclonedds/cyclonedds_linux.xml
+            -e ROS_LOCALHOST_ONLY=0
+            -v "${cyclonedds_config}:/etc/cyclonedds/cyclonedds_linux.xml:ro"
+        )
+    else
+        out_arr+=(-e ROS_LOCALHOST_ONLY=1)
+    fi
+}
+
+yolo_append_docker_env_args() {
+    local -n out_arr="$1"
+    local var_name resolved_var
+    for var_name in "${YOLO_CORE_VARS[@]}"; do
+        if [[ "${var_name}" == "YOLO_MODELS_DIR" ]]; then
+            out_arr+=(-e "YOLO_MODELS_DIR=${YOLO_MODELS_DIR}")
+        else
+            resolved_var="YOLO_RESOLVED_${var_name#YOLO_}"
+            out_arr+=(-e "${var_name}=${!resolved_var}")
+        fi
+    done
+    for var_name in "${YOLO_OPTIONAL_VARS[@]}"; do
+        resolved_var="YOLO_RESOLVED_${var_name#YOLO_}"
+        if [[ -n "${!resolved_var}" ]]; then
+            out_arr+=(-e "${var_name}=${!resolved_var}")
+        fi
+    done
+}
+
 yolo_normalize_bool() {
     local name="$1"
     local raw="${2,,}"

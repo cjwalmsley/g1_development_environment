@@ -38,42 +38,35 @@ Options:
 EOF
 }
 
-require_arg() {
-    if [[ $# -lt 2 || -z "${2}" ]]; then
-        echo "Error: option '$1' requires a value." >&2
-        exit 2
-    fi
-}
-
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --variant)
-            require_arg "$@"
+            yolo_require_arg "$@"
             TORCH_VARIANT="$2"
             shift 2
             ;;
         --tag)
-            require_arg "$@"
+            yolo_require_arg "$@"
             IMAGE_TAG="$2"
             shift 2
             ;;
         --base-image)
-            require_arg "$@"
+            yolo_require_arg "$@"
             BASE_IMAGE="$2"
             shift 2
             ;;
         --cpu-index-url)
-            require_arg "$@"
+            yolo_require_arg "$@"
             CPU_INDEX_URL="$2"
             shift 2
             ;;
         --cuda-index-url)
-            require_arg "$@"
+            yolo_require_arg "$@"
             CUDA_INDEX_URL="$2"
             shift 2
             ;;
         --rocm-index-url)
-            require_arg "$@"
+            yolo_require_arg "$@"
             ROCM_INDEX_URL="$2"
             shift 2
             ;;

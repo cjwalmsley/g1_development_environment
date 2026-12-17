@@ -31,22 +31,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN set -eu; \
     case "${TORCH_VARIANT}" in \
         cpu) \
-            pip3 install --no-cache-dir --index-url "${CPU_INDEX_URL}" torch torchvision; \
-            pip3 install --no-cache-dir "${ULTRALYTICS_SPEC}" "numpy>=1.23.0,<2" "packaging>=24.0" onnxruntime; \
+            TORCH_INDEX_URL="${CPU_INDEX_URL}"; \
+            ORT_PKG="onnxruntime"; \
             ;; \
         cuda) \
-            pip3 install --no-cache-dir --index-url "${CUDA_INDEX_URL}" torch torchvision; \
-            pip3 install --no-cache-dir "${ULTRALYTICS_SPEC}" "numpy>=1.23.0,<2" "packaging>=24.0" onnxruntime-gpu; \
+            TORCH_INDEX_URL="${CUDA_INDEX_URL}"; \
+            ORT_PKG="onnxruntime-gpu"; \
             ;; \
         rocm) \
-            pip3 install --no-cache-dir --index-url "${ROCM_INDEX_URL}" torch torchvision; \
-            pip3 install --no-cache-dir "${ULTRALYTICS_SPEC}" "numpy>=1.23.0,<2" "packaging>=24.0" onnxruntime; \
+            TORCH_INDEX_URL="${ROCM_INDEX_URL}"; \
+            ORT_PKG="onnxruntime"; \
             ;; \
         *) \
             echo "Unsupported TORCH_VARIANT='${TORCH_VARIANT}' (expected cpu, cuda, or rocm)" >&2; \
             exit 1; \
             ;; \
-    esac
+    esac; \
+    pip3 install --no-cache-dir --index-url "${TORCH_INDEX_URL}" torch torchvision; \
+    pip3 install --no-cache-dir "${ULTRALYTICS_SPEC}" "numpy>=1.23.0,<2" "packaging>=24.0" "${ORT_PKG}"
 
 WORKDIR /opt/g1_perception_ws
 COPY src/g1_perception_nodes /opt/g1_perception_ws/src/g1_perception_nodes

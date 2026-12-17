@@ -54,51 +54,35 @@ $(yolo_print_common_env)
 EOF
 }
 
-require_arg() {
-    if [[ $# -lt 2 || -z "${2}" ]]; then
-        echo "Error: option '$1' requires a value." >&2
-        exit 2
-    fi
-}
-
-resolve_abs_path() {
-    local target="$1"
-    if [[ "${target}" == /* ]]; then
-        printf '%s\n' "${target}"
-    else
-        printf '%s/%s\n' "$(pwd)" "${target#./}"
-    fi
-}
-
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --variant)
-            require_arg "$@"
+            yolo_require_arg "$@"
             TORCH_VARIANT="$2"
             shift 2
             ;;
         --mode)
-            require_arg "$@"
+            yolo_require_arg "$@"
             DDS_MODE="$2"
             shift 2
             ;;
         --models-dir)
-            require_arg "$@"
+            yolo_require_arg "$@"
             HOST_MODELS_DIR="$2"
             shift 2
             ;;
         --cyclonedds-config)
-            require_arg "$@"
+            yolo_require_arg "$@"
             CYCLONEDDS_CONFIG="$2"
             shift 2
             ;;
         --image)
-            require_arg "$@"
+            yolo_require_arg "$@"
             IMAGE_TAG="$2"
             shift 2
             ;;
         --name)
-            require_arg "$@"
+            yolo_require_arg "$@"
             CONTAINER_NAME="$2"
             shift 2
             ;;
@@ -145,8 +129,8 @@ esac
 
 yolo_resolve_config || exit 2
 
-HOST_MODELS_DIR="$(resolve_abs_path "${HOST_MODELS_DIR}")"
-CYCLONEDDS_CONFIG="$(resolve_abs_path "${CYCLONEDDS_CONFIG}")"
+HOST_MODELS_DIR="$(yolo_resolve_abs_path "${HOST_MODELS_DIR}")"
+CYCLONEDDS_CONFIG="$(yolo_resolve_abs_path "${CYCLONEDDS_CONFIG}")"
 IMAGE_TAG="${IMAGE_TAG:-g1-yolo-workstation:${TORCH_VARIANT}}"
 
 if [[ "${DRY_RUN}" != "true" && ! -d "${HOST_MODELS_DIR}" ]]; then
@@ -178,6 +162,7 @@ case "${TORCH_VARIANT}" in
             --device /dev/kfd
             --device /dev/dri
             --group-add video
+            --group-add render
             --security-opt seccomp=unconfined
         )
         if [[ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]]; then
@@ -186,41 +171,9 @@ case "${TORCH_VARIANT}" in
         ;;
 esac
 
-DOCKER_ARGS+=(
-    -e HOME=/tmp
-    -e ROS_LOG_DIR=/tmp
-    -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-    -e YOLO_CONFIG_DIR=/tmp/Ultralytics
-)
-
-if [[ -n "${ROS_DOMAIN_ID:-}" ]]; then
-    DOCKER_ARGS+=(-e "ROS_DOMAIN_ID=${ROS_DOMAIN_ID}")
-fi
-
-if [[ "${DDS_MODE}" == "live" ]]; then
-    DOCKER_ARGS+=(
-        -e CYCLONEDDS_URI=file:///etc/cyclonedds/cyclonedds_linux.xml
-        -e ROS_LOCALHOST_ONLY=0
-        -v "${CYCLONEDDS_CONFIG}:/etc/cyclonedds/cyclonedds_linux.xml:ro"
-    )
-else
-    DOCKER_ARGS+=(-e ROS_LOCALHOST_ONLY=1)
-fi
-
-DOCKER_ARGS+=(
-    -e "YOLO_MODELS_DIR=${YOLO_MODELS_DIR}"
-    -e "YOLO_MODEL_PATH=${YOLO_RESOLVED_MODEL_PATH}"
-    -e "YOLO_DEVICE=${YOLO_RESOLVED_DEVICE}"
-    -e "YOLO_CONF_THRESHOLD=${YOLO_RESOLVED_CONF_THRESHOLD}"
-    -e "YOLO_IOU_THRESHOLD=${YOLO_RESOLVED_IOU_THRESHOLD}"
-    -e "YOLO_IMGSZ=${YOLO_RESOLVED_IMGSZ}"
-    -e "YOLO_MAX_FPS=${YOLO_RESOLVED_MAX_FPS}"
-    -e "YOLO_PUBLISH_ANNOTATED_IMAGE=${YOLO_RESOLVED_PUBLISH_ANNOTATED_IMAGE}"
-)
-
-if [[ -n "${YOLO_RESOLVED_ITEM_CLASS_NAMES}" ]]; then
-    DOCKER_ARGS+=(-e "YOLO_ITEM_CLASS_NAMES=${YOLO_RESOLVED_ITEM_CLASS_NAMES}")
-fi
+yolo_append_docker_dds_args "${DDS_MODE}" "${CYCLONEDDS_CONFIG}" DOCKER_ARGS
+DOCKER_ARGS+=(-e YOLO_CONFIG_DIR=/tmp/Ultralytics)
+yolo_append_docker_env_args DOCKER_ARGS
 
 DOCKER_ARGS+=(
     -v "${HOST_MODELS_DIR}:/models:ro"

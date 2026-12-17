@@ -36,14 +36,21 @@ def _write_argv_logger_stub(bin_path: Path, log_path: Path, pre_hook: str = "") 
     bin_path.chmod(0o755)
 
 
+def _link_posix_tools(bin_dir: Path, tools) -> None:
+    """Symlink required POSIX binaries into a hermetic test bin directory."""
+    for tool in tools:
+        resolved = shutil.which(tool)
+        if resolved is not None and not (bin_dir / tool).exists():
+            (bin_dir / tool).symlink_to(resolved)
+
+
 def _install_stub_ros2(tmp_path: Path):
     """Install a stub ros2 binary plus minimal POSIX helpers on a hermetic PATH."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for tool in ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf"):
-        resolved = shutil.which(tool)
-        if resolved is not None and not (bin_dir / tool).exists():
-            (bin_dir / tool).symlink_to(resolved)
+    _link_posix_tools(
+        bin_dir, ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf")
+    )
 
     args_log = tmp_path / "ros2_argv.log"
     env_log = tmp_path / "ros2_env.log"
@@ -321,10 +328,9 @@ def _install_stub_docker(tmp_path: Path, pre_hook: str = ""):
     """Install a stub docker CLI plus POSIX tools on a clean PATH."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for tool in ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf", "grep"):
-        resolved = shutil.which(tool)
-        if resolved is not None and not (bin_dir / tool).exists():
-            (bin_dir / tool).symlink_to(resolved)
+    _link_posix_tools(
+        bin_dir, ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf", "grep")
+    )
 
     log_path = tmp_path / "docker_argv.log"
     _write_argv_logger_stub(bin_dir / "docker", log_path, pre_hook=pre_hook)
@@ -469,10 +475,9 @@ def _install_multi_call_stub_docker(tmp_path: Path, existing_containers: str = "
     """Install a stub docker binary that records every invocation and supports ps."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for tool in ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf", "grep"):
-        resolved = shutil.which(tool)
-        if resolved is not None and not (bin_dir / tool).exists():
-            (bin_dir / tool).symlink_to(resolved)
+    _link_posix_tools(
+        bin_dir, ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf", "grep")
+    )
 
     calls_log = tmp_path / "docker_calls.log"
     docker_bin = bin_dir / "docker"
@@ -589,6 +594,7 @@ def test_start_workstation_rocm_passes_kfd_dri_and_hsa_override(tmp_path: Path):
     assert "/dev/kfd" in devices
     assert "/dev/dri" in devices
     assert "video" in _extract_flag_values(run_args, "--group-add")
+    assert "render" in _extract_flag_values(run_args, "--group-add")
     assert "seccomp=unconfined" in _extract_flag_values(run_args, "--security-opt")
     assert run_args[-1] == "g1-yolo-workstation:rocm"
     assert _extract_env_map(run_args)["HSA_OVERRIDE_GFX_VERSION"] == "11.0.0"
@@ -815,19 +821,20 @@ def test_workstation_compose_defines_cpu_cuda_rocm_and_replay_profiles():
         assert svc_name in services
         svc = services[svc_name]
         assert svc["profiles"] == [profile]
+        assert svc["platform"] == "linux/amd64"
         assert svc["network_mode"] == "host"
         assert svc["ipc"] == "host"
-        env_str = "\n".join(str(item) for item in svc["environment"])
-        assert "HOME=/tmp" in env_str
-        assert "ROS_LOG_DIR=/tmp" in env_str
-        assert "RMW_IMPLEMENTATION=rmw_cyclonedds_cpp" in env_str
+        env = svc["environment"]
+        assert env["HOME"] == "/tmp"
+        assert env["ROS_LOG_DIR"] == "/tmp"
+        assert env["RMW_IMPLEMENTATION"] == "rmw_cyclonedds_cpp"
 
     for variant in ("cpu", "cuda", "rocm"):
         svc = services[f"g1-yolo-{variant}"]
         assert svc["build"]["args"]["TORCH_VARIANT"] == variant
         volumes_str = "\n".join(str(v) for v in svc["volumes"])
         assert ":/models:ro" in volumes_str
-        env_str = "\n".join(str(item) for item in svc["environment"])
+        env = svc["environment"]
         for env_key in (
             "YOLO_MODEL_PATH",
             "YOLO_DEVICE",
@@ -839,7 +846,7 @@ def test_workstation_compose_defines_cpu_cuda_rocm_and_replay_profiles():
             "YOLO_ITEM_CLASS_NAMES",
             "ROS_LOCALHOST_ONLY",
         ):
-            assert env_key in env_str
+            assert env_key in env
 
     cuda_reservations = services["g1-yolo-cuda"]["deploy"]["resources"]["reservations"][
         "devices"
@@ -855,7 +862,10 @@ def test_workstation_compose_defines_cpu_cuda_rocm_and_replay_profiles():
     assert "/dev/kfd:/dev/kfd" in rocm_svc["devices"]
     assert "/dev/dri:/dev/dri" in rocm_svc["devices"]
     assert "video" in rocm_svc["group_add"]
+    assert "render" in rocm_svc["group_add"]
     assert "seccomp=unconfined" in rocm_svc["security_opt"]
+    assert "HSA_OVERRIDE_GFX_VERSION" in rocm_svc["environment"]
+    assert rocm_svc["environment"]["HSA_OVERRIDE_GFX_VERSION"] is None
 
     replay_svc = services["rosbag-replay"]
     assert any(":/bag:ro" in str(v) for v in replay_svc["volumes"])

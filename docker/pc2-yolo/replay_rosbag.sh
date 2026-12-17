@@ -49,31 +49,15 @@ Options:
 EOF
 }
 
-require_arg() {
-    if [[ $# -lt 2 || -z "${2}" ]]; then
-        echo "Error: option '$1' requires a value." >&2
-        exit 2
-    fi
-}
-
-resolve_abs_path() {
-    local target="$1"
-    if [[ "${target}" == /* ]]; then
-        printf '%s\n' "${target}"
-    else
-        printf '%s/%s\n' "$(pwd)" "${target#./}"
-    fi
-}
-
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --bag)
-            require_arg "$@"
+            yolo_require_arg "$@"
             ROSBAG_DIR="$2"
             shift 2
             ;;
         --rate)
-            require_arg "$@"
+            yolo_require_arg "$@"
             RATE="$2"
             shift 2
             ;;
@@ -94,7 +78,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --topics)
-            require_arg "$@"
+            yolo_require_arg "$@"
             TOPICS="$2"
             ALL_TOPICS=false
             shift 2
@@ -104,27 +88,27 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --mode)
-            require_arg "$@"
+            yolo_require_arg "$@"
             DDS_MODE="$2"
             shift 2
             ;;
         --cyclonedds-config)
-            require_arg "$@"
+            yolo_require_arg "$@"
             CYCLONEDDS_CONFIG="$2"
             shift 2
             ;;
         --variant)
-            require_arg "$@"
+            yolo_require_arg "$@"
             TORCH_VARIANT="$2"
             shift 2
             ;;
         --image)
-            require_arg "$@"
+            yolo_require_arg "$@"
             IMAGE_TAG="$2"
             shift 2
             ;;
         --name)
-            require_arg "$@"
+            yolo_require_arg "$@"
             CONTAINER_NAME="$2"
             shift 2
             ;;
@@ -158,8 +142,8 @@ if [[ ! "${RATE}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ "${RATE}" =~ ^0+(\.0+)?$ ]]; t
     exit 2
 fi
 
-ROSBAG_DIR="$(resolve_abs_path "${ROSBAG_DIR}")"
-CYCLONEDDS_CONFIG="$(resolve_abs_path "${CYCLONEDDS_CONFIG}")"
+ROSBAG_DIR="$(yolo_resolve_abs_path "${ROSBAG_DIR}")"
+CYCLONEDDS_CONFIG="$(yolo_resolve_abs_path "${CYCLONEDDS_CONFIG}")"
 IMAGE_TAG="${IMAGE_TAG:-g1-yolo-workstation:${TORCH_VARIANT}}"
 
 if [[ "${DRY_RUN}" != "true" && ! -d "${ROSBAG_DIR}" ]]; then
@@ -177,24 +161,9 @@ DOCKER_ARGS=(
     --name "${CONTAINER_NAME}"
     --network host
     --ipc host
-    -e HOME=/tmp
-    -e ROS_LOG_DIR=/tmp
-    -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 )
 
-if [[ -n "${ROS_DOMAIN_ID:-}" ]]; then
-    DOCKER_ARGS+=(-e "ROS_DOMAIN_ID=${ROS_DOMAIN_ID}")
-fi
-
-if [[ "${DDS_MODE}" == "live" ]]; then
-    DOCKER_ARGS+=(
-        -e CYCLONEDDS_URI=file:///etc/cyclonedds/cyclonedds_linux.xml
-        -e ROS_LOCALHOST_ONLY=0
-        -v "${CYCLONEDDS_CONFIG}:/etc/cyclonedds/cyclonedds_linux.xml:ro"
-    )
-else
-    DOCKER_ARGS+=(-e ROS_LOCALHOST_ONLY=1)
-fi
+yolo_append_docker_dds_args "${DDS_MODE}" "${CYCLONEDDS_CONFIG}" DOCKER_ARGS
 
 DOCKER_ARGS+=(
     -v "${ROSBAG_DIR}:/bag:ro"
