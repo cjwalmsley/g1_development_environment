@@ -8,6 +8,14 @@ pc2_require_arg() {
     fi
 }
 
+pc2_require_target_arg() {
+    pc2_require_arg "$@"
+    if [[ "${2}" == -* ]]; then
+        echo "Error: $1 requires a <user@host> argument." >&2
+        exit 2
+    fi
+}
+
 pc2_resolve_abs_path() {
     local target="$1"
     if [[ "${target}" == /* ]]; then
@@ -41,7 +49,7 @@ pc2_warn_l4t_mismatch() {
 pc2_verify_l4t_text() {
     local context="$1"
     local raw_text="$2"
-    local expected_release="${3:-${EXPECTED_L4T_RELEASE:-R35.3.1}}"
+    local expected_release="${3:-${EXPECTED_L4T_RELEASE:-${G1_PC2_EXPECTED_L4T_RELEASE:-R35.3.1}}}"
 
     if [[ -z "${raw_text}" ]]; then
         echo "Warning: ${context} could not read L4T release information (expected '${expected_release}')." >&2
@@ -62,7 +70,7 @@ pc2_verify_l4t_text() {
 
 pc2_check_l4t_release() {
     local release_file="${1:-${NV_TEGRA_RELEASE_FILE:-/etc/nv_tegra_release}}"
-    local expected_release="${2:-${EXPECTED_L4T_RELEASE:-R35.3.1}}"
+    local expected_release="${2:-${EXPECTED_L4T_RELEASE:-${G1_PC2_EXPECTED_L4T_RELEASE:-R35.3.1}}}"
 
     if [[ ! -r "${release_file}" ]]; then
         echo "Warning: L4T release file not found at '${release_file}' (expected '${expected_release}')." >&2
@@ -77,7 +85,7 @@ pc2_check_l4t_release() {
 pc2_check_remote_l4t_release() {
     local target="$1"
     local remote_release_file="${2:-${NV_TEGRA_RELEASE_FILE:-/etc/nv_tegra_release}}"
-    local expected_release="${3:-${EXPECTED_L4T_RELEASE:-R35.3.1}}"
+    local expected_release="${3:-${EXPECTED_L4T_RELEASE:-${G1_PC2_EXPECTED_L4T_RELEASE:-R35.3.1}}}"
 
     local raw_text=""
     local ssh_rc=0
@@ -137,6 +145,18 @@ pc2_write_active_model_env() {
     printf 'YOLO_MODEL_PATH=%s\nYOLO_IMGSZ=%s\n' "${container_model_path}" "${imgsz}" > "${env_file}"
 }
 
+_pc2_append_env_pair() {
+    local mode="$1"
+    local -n target_arr="$2"
+    local key="$3"
+    local val="$4"
+    if [[ "${mode}" == "shell" ]]; then
+        target_arr+=("${key}=$(printf '%q' "${val}")")
+    else
+        target_arr+=(-e "${key}=${val}")
+    fi
+}
+
 pc2_append_yolo_env_args() {
     local mode="$1"
     local -n out_arr="$2"
@@ -146,11 +166,7 @@ pc2_append_yolo_env_args() {
 
     for var_name in "${YOLO_CORE_VARS[@]}"; do
         if [[ "${var_name}" == "YOLO_MODELS_DIR" ]]; then
-            if [[ "${mode}" == "shell" ]]; then
-                out_arr+=("YOLO_MODELS_DIR=$(printf '%q' "${YOLO_MODELS_DIR}")")
-            else
-                out_arr+=(-e "YOLO_MODELS_DIR=${YOLO_MODELS_DIR}")
-            fi
+            _pc2_append_env_pair "${mode}" out_arr "YOLO_MODELS_DIR" "${YOLO_MODELS_DIR}"
             continue
         fi
         if [[ "${skip_model_path}" == "true" && "${var_name}" == "YOLO_MODEL_PATH" ]]; then
@@ -160,21 +176,13 @@ pc2_append_yolo_env_args() {
             continue
         fi
         resolved_var="YOLO_RESOLVED_${var_name#YOLO_}"
-        if [[ "${mode}" == "shell" ]]; then
-            out_arr+=("${var_name}=$(printf '%q' "${!resolved_var}")")
-        else
-            out_arr+=(-e "${var_name}=${!resolved_var}")
-        fi
+        _pc2_append_env_pair "${mode}" out_arr "${var_name}" "${!resolved_var}"
     done
 
     for var_name in "${YOLO_OPTIONAL_VARS[@]}"; do
         resolved_var="YOLO_RESOLVED_${var_name#YOLO_}"
         if [[ -n "${!resolved_var}" ]]; then
-            if [[ "${mode}" == "shell" ]]; then
-                out_arr+=("${var_name}=$(printf '%q' "${!resolved_var}")")
-            else
-                out_arr+=(-e "${var_name}=${!resolved_var}")
-            fi
+            _pc2_append_env_pair "${mode}" out_arr "${var_name}" "${!resolved_var}"
         fi
     done
 }

@@ -751,6 +751,7 @@ def test_export_engine_dry_run_and_invalid_paths_fail_fast(tmp_path: Path):
     assert not docker_log.exists()
     assert "--runtime nvidia" in dry_local.stdout
     assert "yolo-export-engine.sh" in dry_local.stdout
+    assert "YOLO_MODEL_PATH=/models/future.engine" in dry_local.stdout
 
     dry_remote = subprocess.run(
         [
@@ -1187,6 +1188,28 @@ def test_start_yolo_remote_auto_detects_and_preserves_pc2_active_model_env(
     assert remote_env["YOLO_MODEL_PATH"] == "/models/g1_items.engine"
     assert remote_env["YOLO_IMGSZ"] == "512"
     assert remote_env["YOLO_CONF_THRESHOLD"] == "0.65"
+
+
+def test_start_yolo_remote_forwards_cyclonedds_config_and_expected_l4t_env(
+    tmp_path: Path,
+):
+    """CYCLONEDDS_CONFIG and EXPECTED_L4T_RELEASE env vars forward to remote PC2."""
+    custom_dds = "/opt/custom/cyclonedds_pc2.xml"
+    missing_tegra = tmp_path / "no_tegra_release"
+    res, _, ssh_argv, _, _ = _run_start_yolo(
+        tmp_path,
+        ["--remote", "unitree@192.168.123.164", "--no-logs"],
+        extra_env={
+            "NV_TEGRA_RELEASE_FILE": str(missing_tegra),
+            "CYCLONEDDS_CONFIG": custom_dds,
+            "EXPECTED_L4T_RELEASE": "R35.4.1",
+        },
+        tegra_text=None,
+    )
+    assert res.returncode == 0, res.stderr
+    remote_cmd = ssh_argv[2]
+    assert f"CYCLONEDDS_CONFIG_OVERRIDE={custom_dds}" in remote_cmd
+    assert "EXPECTED_L4T_RELEASE=R35.4.1" in remote_cmd
 
 
 def test_start_yolo_dry_run_and_validation_failures_have_no_side_effects(

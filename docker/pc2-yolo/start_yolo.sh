@@ -45,8 +45,11 @@ HOST_MODELS_DIR_EXPLICIT=false
 if [[ -n "${YOLO_HOST_MODELS_DIR+x}" ]]; then
     HOST_MODELS_DIR_EXPLICIT=true
 fi
-CYCLONEDDS_CONFIG="${CYCLONEDDS_CONFIG:-${HOME:-/tmp}/g1_pc2_yolo/cyclonedds_pc2.xml}"
 CYCLONEDDS_CONFIG_EXPLICIT=false
+if [[ -n "${CYCLONEDDS_CONFIG+x}" ]]; then
+    CYCLONEDDS_CONFIG_EXPLICIT=true
+fi
+CYCLONEDDS_CONFIG="${CYCLONEDDS_CONFIG:-${HOME:-/tmp}/g1_pc2_yolo/cyclonedds_pc2.xml}"
 if [[ -n "${CYCLONEDDS_CONFIG_OVERRIDE+x}" ]]; then
     CYCLONEDDS_CONFIG="${CYCLONEDDS_CONFIG_OVERRIDE}"
     CYCLONEDDS_CONFIG_EXPLICIT=true
@@ -109,11 +112,7 @@ while [[ $# -gt 0 ]]; do
             fi
             ;;
         --target|--host)
-            pc2_require_arg "$@"
-            if [[ "${2}" == -* ]]; then
-                echo "Error: $1 requires a <user@host> argument." >&2
-                exit 2
-            fi
+            pc2_require_target_arg "$@"
             MODE="remote"
             TARGET="$2"
             shift 2
@@ -203,6 +202,9 @@ if [[ "${MODE}" == "remote" ]]; then
     fi
     if [[ -n "${ROS_DOMAIN_ID:-}" ]]; then
         REMOTE_ENV+=("ROS_DOMAIN_ID=$(printf '%q' "${ROS_DOMAIN_ID}")")
+    fi
+    if [[ -n "${EXPECTED_L4T_RELEASE:-}" ]]; then
+        REMOTE_ENV+=("EXPECTED_L4T_RELEASE=$(printf '%q' "${EXPECTED_L4T_RELEASE}")")
     fi
 
     REMOTE_ARGS=("--local")

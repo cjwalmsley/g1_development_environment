@@ -53,11 +53,7 @@ while [[ $# -gt 0 ]]; do
             fi
             ;;
         --target|--host)
-            pc2_require_arg "$@"
-            if [[ "${2}" == -* ]]; then
-                echo "Error: $1 requires a <user@host> argument." >&2
-                exit 2
-            fi
+            pc2_require_target_arg "$@"
             DEPLOY=true
             TARGET="$2"
             shift 2

@@ -77,11 +77,7 @@ while [[ $# -gt 0 ]]; do
             fi
             ;;
         --target|--host)
-            pc2_require_arg "$@"
-            if [[ "${2}" == -* ]]; then
-                echo "Error: $1 requires a <user@host> argument." >&2
-                exit 2
-            fi
+            pc2_require_target_arg "$@"
             MODE="remote"
             TARGET="$2"
             shift 2
@@ -257,7 +253,7 @@ fi
 if [[ "${DRY_RUN}" == "true" ]]; then
     printf '%q ' "${EXPORT_CMD[@]}"
     printf '\n'
-    echo "# Would update ${HOST_MODELS_DIR}/active_model.env: YOLO_MODEL_PATH=${CONTAINER_MODEL_PATH} YOLO_IMGSZ=${IMGSZ}"
+    echo "# Would update ${HOST_MODELS_DIR}/active_model.env: YOLO_MODEL_PATH=${CONTAINER_OUTPUT_PATH} YOLO_IMGSZ=${IMGSZ}"
     exit 0
 fi
 
