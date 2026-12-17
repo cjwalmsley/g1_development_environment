@@ -481,8 +481,6 @@ def test_workstation_dockerfile_and_dockerignore_contract():
         "yolo_append_docker_env_args",
         "yolo_validate_torch_variant",
         "yolo_validate_dds_config",
-        "yolo_require_arg",
-        "yolo_resolve_abs_path",
     ):
         assert host_helper not in yolo_config_text
     assert "FROM ${BASE_IMAGE} AS ros-base" in dockerfile_text

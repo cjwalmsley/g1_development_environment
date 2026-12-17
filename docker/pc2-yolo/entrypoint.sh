@@ -1,23 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-for setup_file in \
-    /opt/ros/humble/setup.bash \
-    /opt/g1_perception_ws/install/setup.bash \
-    /workspace/install/setup.bash; do
-    if [[ -f "${setup_file}" ]]; then
-        set +u
-        # shellcheck disable=SC1090
-        source "${setup_file}"
-        set -u
-    fi
-done
-
-export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
-export HOME="${HOME:-/tmp}"
-export ROS_LOG_DIR="${ROS_LOG_DIR:-/tmp}"
-export YOLO_CONFIG_DIR="${YOLO_CONFIG_DIR:-/tmp/Ultralytics}"
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "/usr/local/lib/yolo_config.sh" ]]; then
     # shellcheck disable=SC1091
@@ -26,6 +9,9 @@ else
     # shellcheck disable=SC1091
     source "${SCRIPT_DIR}/yolo_config.sh"
 fi
+
+yolo_source_ros_env
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
 
 yolo_init_defaults
 DRY_RUN="${YOLO_DRY_RUN:-false}"
