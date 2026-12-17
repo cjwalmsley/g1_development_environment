@@ -29,6 +29,8 @@ setup(
     entry_points={
         "console_scripts": [
             "yolo_detector_node = g1_perception_nodes.yolo_detector_node:main",
+            "extract_training_frames = g1_perception_nodes.extract_training_frames:main",
+            "prepare_yolo_dataset = g1_perception_nodes.prepare_yolo_dataset:main",
         ],
     },
 )
