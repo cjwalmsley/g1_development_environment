@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 DOCKERFILE="${SCRIPT_DIR}/Dockerfile.workstation"
 
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/yolo_config.sh"
+source "${SCRIPT_DIR}/workstation_common.sh"
 
 TORCH_VARIANT="${TORCH_VARIANT:-cpu}"
 BASE_IMAGE="${BASE_IMAGE:-}"

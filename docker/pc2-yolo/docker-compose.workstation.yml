@@ -70,7 +70,7 @@ services:
       - /dev/dri:/dev/dri
     group_add:
       - video
-      - render
+      - "${ROCM_RENDER_GID:-44}"
     security_opt:
       - seccomp=unconfined
     environment:
@@ -80,7 +80,11 @@ services:
   rosbag-replay:
     profiles: ["replay"]
     platform: linux/amd64
-    image: ${YOLO_REPLAY_IMAGE:-g1-yolo-workstation:cpu}
+    build:
+      context: ../..
+      dockerfile: docker/pc2-yolo/Dockerfile.workstation
+      target: ros-base
+    image: ${YOLO_REPLAY_IMAGE:-g1-yolo-rosbag-replay:humble}
     container_name: g1_yolo_rosbag_replay
     network_mode: host
     ipc: host

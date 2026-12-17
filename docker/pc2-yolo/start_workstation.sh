@@ -8,7 +8,11 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/yolo_config.sh"
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/workstation_common.sh"
 
+# Host models directory is always bind-mounted read-only at /models (matching Compose).
+YOLO_MODELS_DIR="/models"
 yolo_init_defaults
 
 TORCH_VARIANT="${TORCH_VARIANT:-cpu}"
@@ -50,6 +54,7 @@ Environment overrides:
   CYCLONEDDS_CONFIG             CycloneDDS XML path for live mode
   CONTAINER_NAME                Container name (default: g1_yolo_workstation)
   IMAGE_TAG                     Docker image tag (default: g1-yolo-workstation:<variant>)
+  ROCM_RENDER_GID               Numeric host 'render' GID for --variant rocm (auto-detected if unset)
 $(yolo_print_common_env)
 EOF
 }
@@ -119,14 +124,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 TORCH_VARIANT="$(yolo_validate_torch_variant "${TORCH_VARIANT}")" || exit 2
-case "${DDS_MODE}" in
-    offline|live) ;;
-    *)
-        echo "Error: invalid --mode '${DDS_MODE}'. Expected 'offline' or 'live'." >&2
-        exit 2
-        ;;
-esac
-
 yolo_resolve_config || exit 2
 
 HOST_MODELS_DIR="$(yolo_resolve_abs_path "${HOST_MODELS_DIR}")"
@@ -139,10 +136,7 @@ if [[ "${DRY_RUN}" != "true" && ! -d "${HOST_MODELS_DIR}" ]]; then
     exit 1
 fi
 
-if [[ "${DDS_MODE}" == "live" && ! -f "${CYCLONEDDS_CONFIG}" ]]; then
-    echo "Error: CycloneDDS config not found at '${CYCLONEDDS_CONFIG}' for --mode live." >&2
-    exit 1
-fi
+yolo_validate_dds_config "${DDS_MODE}" "${CYCLONEDDS_CONFIG}" || exit $?
 
 DOCKER_ARGS=(
     docker run -d
@@ -162,9 +156,23 @@ case "${TORCH_VARIANT}" in
             --device /dev/kfd
             --device /dev/dri
             --group-add video
-            --group-add render
             --security-opt seccomp=unconfined
         )
+        RENDER_GID="${ROCM_RENDER_GID:-}"
+        if [[ -n "${RENDER_GID}" ]]; then
+            if [[ ! "${RENDER_GID}" =~ ^[0-9]+$ ]]; then
+                echo "Error: ROCM_RENDER_GID must be a numeric group ID, got '${RENDER_GID}'." >&2
+                exit 2
+            fi
+        elif command -v getent >/dev/null 2>&1; then
+            render_entry="$(getent group render 2>/dev/null || true)"
+            if [[ -n "${render_entry}" ]]; then
+                IFS=':' read -r _ _ RENDER_GID _ <<< "${render_entry}"
+            fi
+        fi
+        if [[ "${RENDER_GID}" =~ ^[0-9]+$ ]]; then
+            DOCKER_ARGS+=(--group-add "${RENDER_GID}")
+        fi
         if [[ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]]; then
             DOCKER_ARGS+=(-e "HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION}")
         fi
@@ -180,22 +188,22 @@ DOCKER_ARGS+=(
     "${IMAGE_TAG}"
 )
 
-if [[ "${DRY_RUN}" == "true" ]]; then
-    if [[ "${BUILD_FIRST}" == "true" ]]; then
-        "${SCRIPT_DIR}/build_workstation.sh" \
-            --variant "${TORCH_VARIANT}" \
-            --tag "${IMAGE_TAG}" \
-            --dry-run
+if [[ "${BUILD_FIRST}" == "true" ]]; then
+    BUILD_CMD=(
+        "${SCRIPT_DIR}/build_workstation.sh"
+        --variant "${TORCH_VARIANT}"
+        --tag "${IMAGE_TAG}"
+    )
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        BUILD_CMD+=(--dry-run)
     fi
+    "${BUILD_CMD[@]}"
+fi
+
+if [[ "${DRY_RUN}" == "true" ]]; then
     printf '%q ' "${DOCKER_ARGS[@]}"
     printf '\n'
     exit 0
-fi
-
-if [[ "${BUILD_FIRST}" == "true" ]]; then
-    "${SCRIPT_DIR}/build_workstation.sh" \
-        --variant "${TORCH_VARIANT}" \
-        --tag "${IMAGE_TAG}"
 fi
 
 EXISTING_CONTAINERS="$(docker ps -a --format '{{.Names}}')"

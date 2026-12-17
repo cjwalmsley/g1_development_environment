@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/yolo_config.sh"
+source "${SCRIPT_DIR}/workstation_common.sh"
 
 ROSBAG_DIR="${ROSBAG_DIR:-${REPO_ROOT}/captures/lab_belt/bags/item_yellow_sponge_20261210_160727}"
 RATE="${ROSBAG_RATE:-1.0}"
@@ -129,13 +129,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 TORCH_VARIANT="$(yolo_validate_torch_variant "${TORCH_VARIANT}")" || exit 2
-case "${DDS_MODE}" in
-    offline|live) ;;
-    *)
-        echo "Error: invalid --mode '${DDS_MODE}'. Expected 'offline' or 'live'." >&2
-        exit 2
-        ;;
-esac
 
 if [[ ! "${RATE}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ "${RATE}" =~ ^0+(\.0+)?$ ]]; then
     echo "Error: --rate must be > 0, got '${RATE}'." >&2
@@ -151,10 +144,7 @@ if [[ "${DRY_RUN}" != "true" && ! -d "${ROSBAG_DIR}" ]]; then
     exit 1
 fi
 
-if [[ "${DDS_MODE}" == "live" && ! -f "${CYCLONEDDS_CONFIG}" ]]; then
-    echo "Error: CycloneDDS config not found at '${CYCLONEDDS_CONFIG}' for --mode live." >&2
-    exit 1
-fi
+yolo_validate_dds_config "${DDS_MODE}" "${CYCLONEDDS_CONFIG}" || exit $?
 
 DOCKER_ARGS=(
     docker run --rm

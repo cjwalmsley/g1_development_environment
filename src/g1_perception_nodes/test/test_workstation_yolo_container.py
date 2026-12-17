@@ -11,6 +11,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 YOLO_DIR = REPO_ROOT / "docker" / "pc2-yolo"
 YOLO_CONFIG_SH = YOLO_DIR / "yolo_config.sh"
+WORKSTATION_COMMON_SH = YOLO_DIR / "workstation_common.sh"
 ENTRYPOINT_SH = YOLO_DIR / "entrypoint.sh"
 BUILD_WORKSTATION_SH = YOLO_DIR / "build_workstation.sh"
 START_WORKSTATION_SH = YOLO_DIR / "start_workstation.sh"
@@ -36,21 +37,21 @@ def _write_argv_logger_stub(bin_path: Path, log_path: Path, pre_hook: str = "") 
     bin_path.chmod(0o755)
 
 
-def _link_posix_tools(bin_dir: Path, tools) -> None:
-    """Symlink required POSIX binaries into a hermetic test bin directory."""
-    for tool in tools:
+def _prepare_stub_bin(tmp_path: Path, extra_tools=()) -> Path:
+    """Create a hermetic bin directory with baseline POSIX tools linked."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    base_tools = ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf")
+    for tool in (*base_tools, *extra_tools):
         resolved = shutil.which(tool)
         if resolved is not None and not (bin_dir / tool).exists():
             (bin_dir / tool).symlink_to(resolved)
+    return bin_dir
 
 
 def _install_stub_ros2(tmp_path: Path):
     """Install a stub ros2 binary plus minimal POSIX helpers on a hermetic PATH."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    _link_posix_tools(
-        bin_dir, ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf")
-    )
+    bin_dir = _prepare_stub_bin(tmp_path)
 
     args_log = tmp_path / "ros2_argv.log"
     env_log = tmp_path / "ros2_env.log"
@@ -73,7 +74,13 @@ def _build_clean_env(bin_dir: Path, extra_env=None) -> dict:
         k: v
         for k, v in os.environ.items()
         if not k.startswith(
-            ("YOLO_", "CYCLONEDDS_", "TORCH_VARIANT", "ROS_LOCALHOST_ONLY")
+            (
+                "YOLO_",
+                "CYCLONEDDS_",
+                "TORCH_VARIANT",
+                "ROS_LOCALHOST_ONLY",
+                "ROCM_RENDER_GID",
+            )
         )
         and k not in ("HOME", "ROS_LOG_DIR", "RMW_IMPLEMENTATION")
     }
@@ -134,6 +141,7 @@ def _parse_launch_kv(argv):
     "script_path",
     [
         YOLO_CONFIG_SH,
+        WORKSTATION_COMMON_SH,
         ENTRYPOINT_SH,
         BUILD_WORKSTATION_SH,
         START_WORKSTATION_SH,
@@ -324,16 +332,35 @@ def test_entrypoint_command_passthrough_runs_directly(tmp_path: Path):
     assert argv == []
 
 
-def _install_stub_docker(tmp_path: Path, pre_hook: str = ""):
-    """Install a stub docker CLI plus POSIX tools on a clean PATH."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    _link_posix_tools(
-        bin_dir, ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf", "grep")
+def test_entrypoint_is_self_contained_without_host_workstation_helpers(
+    tmp_path: Path,
+):
+    """entrypoint.sh runs cleanly with only yolo_config.sh (no workstation_common.sh)."""
+    isolated_dir = tmp_path / "isolated"
+    isolated_dir.mkdir()
+    shutil.copy2(ENTRYPOINT_SH, isolated_dir / "entrypoint.sh")
+    shutil.copy2(YOLO_CONFIG_SH, isolated_dir / "yolo_config.sh")
+
+    bin_dir, args_log, _ = _install_stub_ros2(tmp_path)
+    env = _build_clean_env(bin_dir)
+    res = subprocess.run(
+        ["bash", str(isolated_dir / "entrypoint.sh"), "--dry-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    assert res.returncode == 0, res.stderr
+    assert "ros2 launch g1_perception_nodes yolo_detector.launch.py" in res.stdout
+    assert not args_log.exists()
+
+
+def _install_stub_docker(tmp_path: Path):
+    """Install a stub docker CLI plus POSIX tools on a clean PATH."""
+    bin_dir = _prepare_stub_bin(tmp_path, extra_tools=("grep",))
 
     log_path = tmp_path / "docker_argv.log"
-    _write_argv_logger_stub(bin_dir / "docker", log_path, pre_hook=pre_hook)
+    _write_argv_logger_stub(bin_dir / "docker", log_path)
     return bin_dir, log_path
 
 
@@ -444,40 +471,59 @@ def test_workstation_dockerfile_and_dockerignore_contract():
     assert "!docker/pc2-yolo/entrypoint.sh" in dockerignore_text
     assert "!docker/pc2-yolo/yolo_config.sh" in dockerignore_text
     assert "!config/cyclonedds_linux.xml" in dockerignore_text
+    assert "workstation_common.sh" not in dockerignore_text
 
     dockerfile_text = DOCKERFILE_WORKSTATION.read_text(encoding="utf-8")
-    assert "ARG TORCH_VARIANT=cpu" in dockerfile_text
+    assert "workstation_common.sh" not in dockerfile_text
+    yolo_config_text = YOLO_CONFIG_SH.read_text(encoding="utf-8")
+    for host_helper in (
+        "yolo_append_docker_dds_args",
+        "yolo_append_docker_env_args",
+        "yolo_validate_torch_variant",
+        "yolo_validate_dds_config",
+        "yolo_require_arg",
+        "yolo_resolve_abs_path",
+    ):
+        assert host_helper not in yolo_config_text
+    assert "FROM ${BASE_IMAGE} AS ros-base" in dockerfile_text
+    assert "FROM ros-base AS workstation" in dockerfile_text
+    ros_base_section, workstation_section = dockerfile_text.split(
+        "FROM ros-base AS workstation", 1
+    )
+    assert "ros-humble-rmw-cyclonedds-cpp" in ros_base_section
+    assert "ros-humble-rosbag2" in ros_base_section
+    assert "ros-humble-rosbag2-storage-default-plugins" in ros_base_section
+    assert "ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp" in ros_base_section
+    assert "ENV HOME=/tmp" in ros_base_section
+    assert "ENV ROS_LOG_DIR=/tmp" in ros_base_section
+    assert "torch" not in ros_base_section
+    assert "ultralytics" not in ros_base_section
+
+    assert "ARG TORCH_VARIANT=cpu" in workstation_section
     for variant in ("cpu", "cuda", "rocm"):
-        assert variant in dockerfile_text
-    assert "ultralytics>=8.4.0,<8.5.0" in dockerfile_text
-    assert "numpy>=1.23.0,<2" in dockerfile_text or "numpy<2" in dockerfile_text
-    assert "ros-humble-rmw-cyclonedds-cpp" in dockerfile_text
-    assert "ros-humble-vision-msgs" in dockerfile_text
-    assert "ros-humble-rosbag2" in dockerfile_text
-    assert "g1_perception_nodes" in dockerfile_text
-    assert "ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp" in dockerfile_text
-    assert "ENV HOME=/tmp" in dockerfile_text
-    assert "ENV ROS_LOG_DIR=/tmp" in dockerfile_text
-    assert "ENV YOLO_CONFIG_DIR=/tmp/Ultralytics" in dockerfile_text
-    assert "/models" in dockerfile_text
+        assert variant in workstation_section
+    assert "ultralytics>=8.4.0,<8.5.0" in workstation_section
+    assert (
+        "numpy>=1.23.0,<2" in workstation_section or "numpy<2" in workstation_section
+    )
+    assert "ros-humble-vision-msgs" in workstation_section
+    assert "g1_perception_nodes" in workstation_section
+    assert "ENV YOLO_CONFIG_DIR=/tmp/Ultralytics" in workstation_section
+    assert "/models" in workstation_section
     assert (
         "COPY docker/pc2-yolo/yolo_config.sh /usr/local/lib/yolo_config.sh"
-        in dockerfile_text
+        in workstation_section
     )
     assert (
         "COPY docker/pc2-yolo/entrypoint.sh /usr/local/bin/yolo-entrypoint.sh"
-        in dockerfile_text
+        in workstation_section
     )
-    assert 'ENTRYPOINT ["/usr/local/bin/yolo-entrypoint.sh"]' in dockerfile_text
+    assert 'ENTRYPOINT ["/usr/local/bin/yolo-entrypoint.sh"]' in workstation_section
 
 
 def _install_multi_call_stub_docker(tmp_path: Path, existing_containers: str = ""):
     """Install a stub docker binary that records every invocation and supports ps."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    _link_posix_tools(
-        bin_dir, ("bash", "dirname", "basename", "mkdir", "cat", "tr", "printf", "grep")
-    )
+    bin_dir = _prepare_stub_bin(tmp_path, extra_tools=("grep",))
 
     calls_log = tmp_path / "docker_calls.log"
     docker_bin = bin_dir / "docker"
@@ -513,17 +559,39 @@ def _extract_env_map(tokens):
     return env_map
 
 
+def _install_stub_getent(
+    bin_dir: Path, group_line: str = "", exit_code: int = 0
+) -> None:
+    """Install a stub getent binary returning a synthetic group database line."""
+    getent_bin = bin_dir / "getent"
+    output_stmt = f'printf "%s\\n" "{group_line}"\n' if group_line else ""
+    getent_bin.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"{output_stmt}"
+        f"exit {exit_code}\n",
+        encoding="utf-8",
+    )
+    getent_bin.chmod(0o755)
+
+
 def _run_start_workstation(
     tmp_path: Path,
     cli_args,
     extra_env=None,
     create_models_dir=True,
     existing_containers="",
+    render_group_entry=None,
 ):
     """Execute start_workstation.sh with stubbed docker."""
     bin_dir, calls_log = _install_multi_call_stub_docker(
         tmp_path, existing_containers=existing_containers
     )
+    if render_group_entry is not None:
+        if render_group_entry:
+            _install_stub_getent(bin_dir, group_line=render_group_entry, exit_code=0)
+        else:
+            _install_stub_getent(bin_dir, group_line="", exit_code=2)
     models_dir = tmp_path / "models"
     if create_models_dir:
         models_dir.mkdir(exist_ok=True)
@@ -582,22 +650,64 @@ def test_start_workstation_cuda_passes_gpus_all(tmp_path: Path):
 
 
 def test_start_workstation_rocm_passes_kfd_dri_and_hsa_override(tmp_path: Path):
-    """--variant rocm passes /dev/kfd, /dev/dri, video group, seccomp, and HSA override."""
+    """--variant rocm passes /dev/kfd, /dev/dri, video + numeric render GID, seccomp, and HSA."""
     res, calls, _ = _run_start_workstation(
         tmp_path,
         ["--variant", "rocm", "--no-logs"],
         extra_env={"HSA_OVERRIDE_GFX_VERSION": "11.0.0"},
+        render_group_entry="render:x:992:ronin,ollama",
     )
     assert res.returncode == 0, res.stderr
     run_args = calls[-1]
     devices = _extract_flag_values(run_args, "--device")
     assert "/dev/kfd" in devices
     assert "/dev/dri" in devices
-    assert "video" in _extract_flag_values(run_args, "--group-add")
-    assert "render" in _extract_flag_values(run_args, "--group-add")
+    group_adds = _extract_flag_values(run_args, "--group-add")
+    assert "video" in group_adds
+    assert "992" in group_adds
+    assert "render" not in group_adds
     assert "seccomp=unconfined" in _extract_flag_values(run_args, "--security-opt")
     assert run_args[-1] == "g1-yolo-workstation:rocm"
     assert _extract_env_map(run_args)["HSA_OVERRIDE_GFX_VERSION"] == "11.0.0"
+
+
+def test_start_workstation_rocm_omits_render_group_when_host_has_none(tmp_path: Path):
+    """--variant rocm passes only video when host has no render group."""
+    res, calls, _ = _run_start_workstation(
+        tmp_path,
+        ["--variant", "rocm", "--no-logs"],
+        render_group_entry="",
+    )
+    assert res.returncode == 0, res.stderr
+    run_args = calls[-1]
+    group_adds = _extract_flag_values(run_args, "--group-add")
+    assert group_adds == ["video"]
+
+
+def test_start_workstation_rocm_honors_rocm_render_gid_override_and_validates(
+    tmp_path: Path,
+):
+    """ROCM_RENDER_GID overrides host lookup and rejects non-numeric values before docker."""
+    res, calls, _ = _run_start_workstation(
+        tmp_path,
+        ["--variant", "rocm", "--no-logs"],
+        extra_env={"ROCM_RENDER_GID": "109"},
+        render_group_entry="render:x:992:ronin",
+    )
+    assert res.returncode == 0, res.stderr
+    group_adds = _extract_flag_values(calls[-1], "--group-add")
+    assert "109" in group_adds
+    assert "992" not in group_adds
+
+    bad_dir = tmp_path / "bad_gid"
+    bad_dir.mkdir()
+    bad_res, bad_calls, _ = _run_start_workstation(
+        bad_dir,
+        ["--variant", "rocm", "--no-logs"],
+        extra_env={"ROCM_RENDER_GID": "render"},
+    )
+    assert bad_res.returncode != 0
+    assert bad_calls == []
 
 
 def test_start_workstation_live_mode_mounts_cyclonedds_and_disables_localhost_only(
@@ -660,6 +770,35 @@ def test_start_workstation_forwards_perception_overrides_and_removes_existing(
     assert env_map["YOLO_ITEM_CLASS_NAMES"] == "yellow_sponge,blue_box"
 
 
+def test_start_workstation_pins_container_models_dir_when_host_env_sets_yolo_models_dir(
+    tmp_path: Path,
+):
+    """Host YOLO_MODELS_DIR env never desynchronizes the container /models mount target."""
+    res_default, calls_default, models_dir = _run_start_workstation(
+        tmp_path,
+        ["--no-logs"],
+        extra_env={"YOLO_MODELS_DIR": "/host/leaked/models"},
+    )
+    assert res_default.returncode == 0, res_default.stderr
+    run_default = calls_default[-1]
+    assert f"{models_dir}:/models:ro" in _extract_flag_values(run_default, "-v")
+    env_default = _extract_env_map(run_default)
+    assert env_default["YOLO_MODELS_DIR"] == "/models"
+    assert env_default["YOLO_MODEL_PATH"] == "/models/best.pt"
+
+    rel_dir = tmp_path / "rel_case"
+    rel_dir.mkdir()
+    res_rel, calls_rel, _ = _run_start_workstation(
+        rel_dir,
+        ["--no-logs", "--model-path", "custom.onnx"],
+        extra_env={"YOLO_MODELS_DIR": "/host/leaked/models"},
+    )
+    assert res_rel.returncode == 0, res_rel.stderr
+    env_rel = _extract_env_map(calls_rel[-1])
+    assert env_rel["YOLO_MODELS_DIR"] == "/models"
+    assert env_rel["YOLO_MODEL_PATH"] == "/models/custom.onnx"
+
+
 def test_start_workstation_dry_run_and_build_skip_docker_and_models_dir_check(
     tmp_path: Path,
 ):
@@ -683,6 +822,18 @@ def test_start_workstation_dry_run_and_build_skip_docker_and_models_dir_check(
     assert "TORCH_VARIANT=cuda" in res.stdout
     assert "docker run -d" in res.stdout
     assert "--gpus all" in res.stdout
+
+
+def test_start_workstation_live_build_invokes_docker_build_before_run(tmp_path: Path):
+    """--build without --dry-run builds the target image before starting the container."""
+    res, calls, _ = _run_start_workstation(
+        tmp_path,
+        ["--variant", "cuda", "--build", "--no-logs"],
+    )
+    assert res.returncode == 0, res.stderr
+    assert calls[0][0] == "build"
+    assert "TORCH_VARIANT=cuda" in _extract_flag_values(calls[0], "--build-arg")
+    assert calls[-1][:2] == ["run", "-d"]
 
 
 @pytest.mark.parametrize(
@@ -806,6 +957,48 @@ def test_replay_rosbag_missing_bag_fails_fast(tmp_path: Path):
     assert calls == []
 
 
+def test_replay_rosbag_live_mode_mounts_cyclonedds_and_disables_localhost_only(
+    tmp_path: Path,
+):
+    """--mode live mounts cyclonedds XML and exports CYCLONEDDS_URI + ROS_LOCALHOST_ONLY=0."""
+    bag_dir = tmp_path / "live_bag"
+    bag_dir.mkdir()
+    dds_xml = tmp_path / "cyclonedds_custom.xml"
+    dds_xml.write_text("<CycloneDDS/>", encoding="utf-8")
+
+    res, calls = _run_replay_rosbag(
+        tmp_path,
+        ["--bag", str(bag_dir), "--mode", "live", "--cyclonedds-config", str(dds_xml)],
+    )
+    assert res.returncode == 0, res.stderr
+    run_args = calls[-1]
+    assert (
+        f"{dds_xml}:/etc/cyclonedds/cyclonedds_linux.xml:ro"
+        in _extract_flag_values(run_args, "-v")
+    )
+    env_map = _extract_env_map(run_args)
+    assert env_map["CYCLONEDDS_URI"] == "file:///etc/cyclonedds/cyclonedds_linux.xml"
+    assert env_map["ROS_LOCALHOST_ONLY"] == "0"
+
+
+@pytest.mark.parametrize(
+    "cli_args,expected_rc",
+    [
+        (["--mode", "remote"], 2),
+        (["--mode", "live", "--cyclonedds-config", "/nonexistent/cyclonedds.xml"], 1),
+    ],
+)
+def test_replay_rosbag_invalid_mode_and_missing_live_cyclonedds_fail_before_docker(
+    tmp_path: Path, cli_args, expected_rc
+):
+    """Invalid --mode or missing live CycloneDDS config fails with expected code before docker."""
+    bag_dir = tmp_path / "bag"
+    bag_dir.mkdir()
+    res, calls = _run_replay_rosbag(tmp_path, ["--bag", str(bag_dir)] + cli_args)
+    assert res.returncode == expected_rc
+    assert calls == []
+
+
 def test_workstation_compose_defines_cpu_cuda_rocm_and_replay_profiles():
     """docker-compose.workstation.yml defines all 4 profiled services and invariants."""
     assert COMPOSE_WORKSTATION_YML.is_file()
@@ -862,12 +1055,17 @@ def test_workstation_compose_defines_cpu_cuda_rocm_and_replay_profiles():
     assert "/dev/kfd:/dev/kfd" in rocm_svc["devices"]
     assert "/dev/dri:/dev/dri" in rocm_svc["devices"]
     assert "video" in rocm_svc["group_add"]
-    assert "render" in rocm_svc["group_add"]
+    assert "render" not in rocm_svc["group_add"]
+    assert "${ROCM_RENDER_GID:-44}" in rocm_svc["group_add"]
     assert "seccomp=unconfined" in rocm_svc["security_opt"]
     assert "HSA_OVERRIDE_GFX_VERSION" in rocm_svc["environment"]
     assert rocm_svc["environment"]["HSA_OVERRIDE_GFX_VERSION"] is None
 
     replay_svc = services["rosbag-replay"]
+    assert replay_svc["build"]["context"] == "../.."
+    assert replay_svc["build"]["dockerfile"] == "docker/pc2-yolo/Dockerfile.workstation"
+    assert replay_svc["build"]["target"] == "ros-base"
+    assert replay_svc["image"] == "${YOLO_REPLAY_IMAGE:-g1-yolo-rosbag-replay:humble}"
     assert any(":/bag:ro" in str(v) for v in replay_svc["volumes"])
     cmd_str = " ".join(str(c) for c in replay_svc["command"])
     assert "ros2 bag play /bag" in cmd_str
