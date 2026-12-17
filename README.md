@@ -25,12 +25,17 @@ g1_development_environment/           # Git Repository Root
 │   └── entrypoint.sh           # Sources ROS 2 + Unitree + Livox + workspace overlays
 ├── config/
 │   ├── cyclonedds_linux.xml    # DDS network config for Linux host Ethernet
+│   ├── g1_items_dataset.yaml   # Canonical four-Item Class YOLO26 dataset manifest
 │   └── MID360_config.json      # Livox Mid-360 LiDAR configuration
 ├── docker/
-│   └── pc2-realsense/          # Standalone linux/arm64 RealSense D435i container for G1 PC2
+│   ├── pc2-realsense/          # Standalone linux/arm64 RealSense D435i container for G1 PC2
+│   └── pc2-yolo/               # Standalone ROS 2 YOLO26 Item recognition containers (PC2 Jetson + workstation)
 ├── docs/
+│   ├── adr/                    # Architecture Decision Records (ADR-0001, ADR-0002)
 │   ├── agents/                 # Agent issue-tracker, triage-label, and domain-doc conventions
-│   └── scene-capture-and-simulation.md  # CLI guide: record scenes/items -> MuJoCo & MoveIt 2
+│   ├── item-recognition-yolo26.md      # End-to-end runbook: custom YOLO26 Item recognition
+│   └── scene-capture-and-simulation.md # CLI guide: record scenes/items -> MuJoCo & MoveIt 2
+├── scripts/                    # Host venv, G1 asset export, DDS env, and YOLO26 training wrappers
 ├── src/                        # Custom ROS 2 Packages (colcon workspace source space)
 │   ├── g1_cognitive_nodes/     # High-level Python cognitive, telemetry & launch package
 │   │   ├── config/             # RViz configs (g1_default.rviz, lab_setup_over_shoulder.rviz)
@@ -41,11 +46,13 @@ g1_development_environment/           # Git Repository Root
 │   │   ├── include/            # C++ headers
 │   │   ├── src/                # g1_control_node.cpp, main.cpp
 │   │   └── test/               # GTest suite (test_g1_control_node.cpp)
+│   ├── g1_perception_nodes/    # Portable ROS 2 YOLO26 2D Item detection & dataset helpers
 │   └── test_imports.py         # Quick smoke-test for rclpy + unitree_sdk2py
 ├── docker-compose.yml          # Services: g1-dev-linux, livox_driver, g1-dev-headless, g1_simulator, g1_telemetry_listener
 ├── .bashrc                     # ROS 2 overlays & CycloneDDS env for docker exec shells
 ├── .env.example                # DISPLAY variable template for Linux hosts
 ├── AGENTS.md                   # Canonical AI coding agent reference
+├── GLOSSARY.md                 # Canonical domain vocabulary (Item, Item Class, Detection)
 └── README.md                   # This file
 ```
 
@@ -124,6 +131,8 @@ docker exec g1_dev_linux sh -lc 'test -O /tmp/.docker.xauth && echo ready'
    ```
 
 > **Scene & Item Reconstruction (MuJoCo + MoveIt 2):** Once the workstation and D435i are running, follow [docs/scene-capture-and-simulation.md](docs/scene-capture-and-simulation.md) for the step-by-step CLI workflow to record a scene and pickable items and recreate them in MuJoCo and MoveIt 2.
+>
+> **Custom Item Recognition (YOLO26 on PC2 & Workstations):** Follow [docs/item-recognition-yolo26.md](docs/item-recognition-yolo26.md) for the end-to-end workflow to collect frames, annotate, train, test offline, and deploy YOLO26 **Item** recognition, and see [docker/pc2-yolo/README.md](docker/pc2-yolo/README.md) for PC2 Jetson and workstation container operations.
 
 ---
 
@@ -184,6 +193,7 @@ The base image (`ros:humble-ros-base`) and all dependencies in `.devcontainer/Do
   - On **ARM64 Linux** (including G1 onboard PC2 or ARM64 Linux workstations): run `g1-dev-linux` or `docker run` with `--network host --ipc host --privileged` natively at full speed.
   - On **Apple Silicon macOS**: run headless build/test workloads via `g1-dev-headless` (or `docker run --rm -it --platform linux/arm64 ...`).
   - For building and deploying the standalone `linux/arm64` **Intel RealSense D435i** container to Unitree G1 PC2 (`192.168.123.164`), see [docker/pc2-realsense/README.md](docker/pc2-realsense/README.md) and `./docker/pc2-realsense/build_and_export.sh`.
+  - For building, deploying, exporting TensorRT FP16 engines, and running the standalone `linux/arm64` **YOLO26 Item recognition** container on Unitree G1 PC2 (`192.168.123.164`, `L4T R35.3.1`), see [docker/pc2-yolo/README.md](docker/pc2-yolo/README.md) and `./docker/pc2-yolo/build_and_export.sh`.
 
 ---
 

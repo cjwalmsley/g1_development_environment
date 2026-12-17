@@ -3,6 +3,7 @@
 Containerised **ROS 2 Humble** workspace (Ubuntu 22.04, `linux/amd64` and `linux/arm64`) for the **Unitree G1 edu+** humanoid (29-DOF body + 14-DOF Dex3-1 hands):
 - `src/g1_cognitive_nodes` (`ament_python`): bridges `/lowstate` (`unitree_hg/msg/LowState`) to `/joint_states`, launches `robot_state_publisher` + `rviz2`, and hosts high-level cognitive logic.
 - `src/g1_control_nodes` (`ament_cmake`): C++17 scaffold for low-level joint control.
+- `src/g1_perception_nodes` (`ament_python`): portable 2D **Item** detection node (`/camera/d435/color/image_raw` → `/perception/detections` & `/perception/annotated_image`) plus dataset extraction/preparation helpers.
 
 ## Execution & Containers
 
@@ -43,6 +44,8 @@ docker buildx build --platform linux/arm64 --load -t g1-humble-dev:arm64 -f .dev
 - **Domain model & ADRs** ([`docs/agents/domain.md`](docs/agents/domain.md)): Read before exploring unfamiliar domain concepts, naming domain terms, or proposing architectural decisions that could conflict with an ADR.
 - **Linux host & robot DDS setup** ([`README.md`](README.md)): Read when configuring X11 display forwarding, static IPv4 (`192.168.123.222/24` on `enx6c6e072266fc`), or CycloneDDS robot connectivity (`config/cyclonedds_linux.xml`).
 - **G1 PC2 RealSense D435i** ([`docker/pc2-realsense/README.md`](docker/pc2-realsense/README.md)): Read when building or deploying the onboard `linux/arm64` camera container (`192.168.123.164`), stopping `video_hub_pc4`, or fixing RViz2 TF timestamp drops (`chrony` sync).
+- **Custom Item recognition runbook** ([`docs/item-recognition-yolo26.md`](docs/item-recognition-yolo26.md)): Read when collecting training frames, annotating in X-AnyLabeling, validating/splitting datasets, training `yolo26s` (CUDA/ROCm/HPC), verifying via rosbag replay, or relocating inference to the laptop.
+- **G1 PC2 & workstation YOLO26 containers** ([`docker/pc2-yolo/README.md`](docker/pc2-yolo/README.md)): Read when building or deploying `g1-pc2-yolo:arm64` (`L4T R35.3.1`), exporting TensorRT FP16 engines on PC2, or running workstation `cpu`/`cuda`/`rocm` inference containers.
 
 ## Agent skills
 
